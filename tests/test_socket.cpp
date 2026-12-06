@@ -16,6 +16,7 @@
 
 #include <string.h>
 
+#include <initializer_list>
 #include <type_traits>
 
 #if OSPRIM_OS_WINDOWS

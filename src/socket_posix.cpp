@@ -11,7 +11,8 @@
  *   is never retried on EINTR: the descriptor is released anyway.
  * - dont_fragment: IP_MTU_DISCOVER / IPV6_MTU_DISCOVER set to PROBE or
  *   DONT (Linux, Android); IP_DONTFRAG / IPV6_DONTFRAG (Apple). A
- *   dual-stack socket sets both the IPv4 and the IPv6 option.
+ *   dual-stack socket sets both the IPv4 and the IPv6 option, except on
+ *   Apple, which refuses IPv4-level options on IPv6 sockets.
  *********************************************************************/
 #if !defined(_GNU_SOURCE) && !defined(__APPLE__)
   #define _GNU_SOURCE 1 // recvmmsg, sendmmsg
@@ -294,7 +295,9 @@ namespace osprim
           if (!r.ok())
             return r;
         }
-        if (v4)
+        // Apple refuses IPv4-level options on IPv6 sockets: a dual-stack
+        // socket only gets the IPv6 option
+        if (v4 && !v6)
           return set_option(s.native, IPPROTO_IP, IP_DONTFRAG, on ? 1 : 0);
 #else
         if (v6)

@@ -282,7 +282,10 @@ namespace osprim
     /// them, so the path MTU can be probed (Linux, Android:
     /// IP_PMTUDISC_PROBE; Windows: IP_DONTFRAGMENT; Apple: IP_DONTFRAG).
     /// false: the OS may fragment large packets. Both IPv4 and IPv6 traffic
-    /// of a dual-stack socket are set.
+    /// of a dual-stack socket are set, except on Apple: it refuses the IPv4
+    /// option on IPv6 sockets, so a dual-stack socket only gets
+    /// IPV6_DONTFRAG (whether that also marks its IPv4 packets is not
+    /// verified: use an IPV4_ONLY socket where it matters).
     /// @pre Open, DATAGRAM
     OSPRIM_API status<socket_option_result> socket_set_dont_fragment(
         socket_handle s, bool on) noexcept;
