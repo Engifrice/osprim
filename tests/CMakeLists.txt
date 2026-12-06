@@ -89,6 +89,7 @@ add_executable(osprim_tests
   test_region.cpp
   test_socket.cpp
   test_path.cpp
+  test_known_dir.cpp
   test_dynlib.cpp
   test_macros.cpp
 )
