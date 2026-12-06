@@ -1,0 +1,339 @@
+/*****************************************************************/ /**
+ * @file   socket_posix.cpp
+ * @brief  Sockets on Linux, Android and Apple.
+ *
+ * - open: SOCK_NONBLOCK | SOCK_CLOEXEC (Linux, Android); Apple has no
+ *   such flags: FD_CLOEXEC and O_NONBLOCK are set right after, then
+ *   SO_NOSIGPIPE. IPV6_V6ONLY is always set explicitly (the defaults
+ *   differ: Linux follows net.ipv6.bindv6only, Apple is dual-stack).
+ *   TCP sockets get SO_REUSEADDR.
+ * - close: SO_LINGER {1, 0} first to abort (reset) a connection. close()
+ *   is never retried on EINTR: the descriptor is released anyway.
+ * - dont_fragment: IP_MTU_DISCOVER / IPV6_MTU_DISCOVER set to PROBE or
+ *   DONT (Linux, Android); IP_DONTFRAG / IPV6_DONTFRAG (Apple). A
+ *   dual-stack socket sets both the IPv4 and the IPv6 option.
+ *********************************************************************/
+#if !defined(_GNU_SOURCE) && !defined(__APPLE__)
+  #define _GNU_SOURCE 1 // recvmmsg, sendmmsg
+#endif
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+  #define __APPLE_USE_RFC_3542 1 // IPV6_DONTFRAG, IPV6_PKTINFO
+#endif
+
+#include "internal.hpp"
+
+#if OSPRIM_OS_WINDOWS
+  #error "socket_posix.cpp is for POSIX platforms only"
+#endif
+
+#include "socket_address.hpp"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/tcp.h>
+#include <unistd.h>
+
+#if OSPRIM_OS_LINUX || OSPRIM_OS_ANDROID
+  // Values from the kernel's uapi headers, for older libc headers
+  #ifndef TCP_NOTSENT_LOWAT
+    #define TCP_NOTSENT_LOWAT 25
+  #endif
+  #ifndef IP_PMTUDISC_DONT
+    #define IP_PMTUDISC_DONT 0
+  #endif
+  #ifndef IP_PMTUDISC_PROBE
+    #define IP_PMTUDISC_PROBE 3
+  #endif
+  #ifndef IPV6_PMTUDISC_DONT
+    #define IPV6_PMTUDISC_DONT 0
+  #endif
+  #ifndef IPV6_PMTUDISC_PROBE
+    #define IPV6_PMTUDISC_PROBE 3
+  #endif
+#endif
+#if OSPRIM_OS_APPLE
+  // netinet/in.h, macOS 11 and later
+  #ifndef IP_DONTFRAG
+    #define IP_DONTFRAG 28
+  #endif
+#endif
+
+namespace osprim
+{
+  inline namespace v0_1
+  {
+    namespace
+    {
+      template<class R>
+      status<R> fail(R r, int err) noexcept
+      {
+        return {r, native_error_kind::NATIVE_ERROR_POSIX_ERRNO, err};
+      }
+
+      template<class R>
+      status<R> fail(R r) noexcept
+      {
+        return {r, native_error_kind::NATIVE_ERROR_NONE, 0};
+      }
+
+      bool set_int(int fd, int level, int name, int value) noexcept
+      {
+        return ::setsockopt(fd, level, name, &value, sizeof(value)) == 0;
+      }
+
+      bool get_int(int fd, int level, int name, int* value) noexcept
+      {
+        socklen_t size = sizeof(*value);
+        return ::getsockopt(fd, level, name, value, &size) == 0;
+      }
+
+      /// @brief Sets an int option, mapping the outcome.
+      status<socket_option_result> set_option(
+          int fd, int level, int name, int value) noexcept
+      {
+        if (set_int(fd, level, name, value))
+          return {};
+        return fail(socket_option_result::SOCKET_OPTION_SYSTEM_ERROR, errno);
+      }
+
+      status<socket_open_result> open_error(int e) noexcept
+      {
+        using R = socket_open_result;
+        switch (e)
+        {
+        case EAFNOSUPPORT:
+        case EPROTONOSUPPORT:
+          return fail(R::SOCKET_OPEN_FAMILY_UNSUPPORTED, e);
+        case EACCES:
+        case EPERM:
+          return fail(R::SOCKET_OPEN_ACCESS_DENIED, e);
+        case EMFILE:
+        case ENFILE:
+          return fail(R::SOCKET_OPEN_TOO_MANY_OPEN, e);
+        case ENOBUFS:
+        case ENOMEM:
+          return fail(R::SOCKET_OPEN_NO_RESOURCES, e);
+        default:
+          return fail(R::SOCKET_OPEN_SYSTEM_ERROR, e);
+        }
+      }
+
+      /// @brief Applies the settings every new socket gets.
+      /// @return 0 on success, else the errno
+      int setup(int fd, const socket_desc& desc) noexcept
+      {
+#if OSPRIM_OS_APPLE
+        const int flags = ::fcntl(fd, F_GETFL);
+        if (::fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || flags < 0
+            || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
+          return errno;
+        if (!set_int(fd, SOL_SOCKET, SO_NOSIGPIPE, 1))
+          return errno;
+#endif
+        if (desc.family != socket_family::SOCKET_FAMILY_IPV4_ONLY
+            && !set_int(
+                fd, IPPROTO_IPV6, IPV6_V6ONLY,
+                desc.family == socket_family::SOCKET_FAMILY_IPV6_ONLY ? 1 : 0))
+          return errno;
+        if (desc.kind == socket_kind::SOCKET_KIND_STREAM
+            && !set_int(fd, SOL_SOCKET, SO_REUSEADDR, 1))
+          return errno;
+        return 0;
+      }
+    } // namespace
+
+    namespace detail
+    {
+      status<initialize_result> platform_socket_initialize() noexcept
+      {
+        return {};
+      }
+
+      void platform_socket_deinitialize() noexcept
+      {
+      }
+
+      status<socket_open_result> platform_socket_open(
+          const socket_desc& desc, native_socket_t* out) noexcept
+      {
+        if (desc.registered_io)
+          return fail(socket_open_result::SOCKET_OPEN_UNSUPPORTED);
+        const bool stream = desc.kind == socket_kind::SOCKET_KIND_STREAM;
+        int type          = stream ? SOCK_STREAM : SOCK_DGRAM;
+#if !OSPRIM_OS_APPLE
+        type |= SOCK_NONBLOCK | SOCK_CLOEXEC;
+#endif
+        const int fd = ::socket(
+            native_family(desc.family), type, stream ? IPPROTO_TCP : IPPROTO_UDP);
+        if (fd < 0)
+          return open_error(errno);
+        const int e = setup(fd, desc);
+        if (e != 0)
+        {
+          ::close(fd);
+          return fail(socket_open_result::SOCKET_OPEN_SYSTEM_ERROR, e);
+        }
+        *out = fd;
+        return {};
+      }
+
+      void platform_socket_close(socket_handle s, bool abort) noexcept
+      {
+        if (abort)
+        {
+          const linger l{1, 0};
+          ::setsockopt(s.native, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+        }
+        ::close(s.native);
+      }
+
+      status<socket_bind_result> platform_socket_bind(
+          socket_handle s, const ip_endpoint& ep) noexcept
+      {
+        using R = socket_bind_result;
+        native_address a;
+        const socklen_t size = endpoint_to_native(ep, s.family, &a);
+        if (::bind(s.native, &a.base, size) == 0)
+          return {};
+        const int e = errno;
+        switch (e)
+        {
+        case EADDRINUSE:
+          return fail(R::SOCKET_BIND_ADDRESS_IN_USE, e);
+        case EADDRNOTAVAIL:
+          return fail(R::SOCKET_BIND_ADDRESS_UNAVAILABLE, e);
+        case EACCES:
+        case EPERM:
+          return fail(R::SOCKET_BIND_ACCESS_DENIED, e);
+        case EAFNOSUPPORT:
+          return fail(R::SOCKET_BIND_WRONG_FAMILY, e);
+        default:
+          return fail(R::SOCKET_BIND_SYSTEM_ERROR, e);
+        }
+      }
+
+      status<socket_endpoint_result> platform_socket_endpoint(
+          socket_handle s, bool remote, ip_endpoint* out) noexcept
+      {
+        using R = socket_endpoint_result;
+        native_address a;
+        socklen_t size = sizeof(a);
+        const int r    = remote ? ::getpeername(s.native, &a.base, &size)
+                                : ::getsockname(s.native, &a.base, &size);
+        if (r != 0)
+        {
+          const int e = errno;
+          if (e == ENOTCONN)
+            return fail(R::SOCKET_ENDPOINT_NONE, e);
+          return fail(R::SOCKET_ENDPOINT_SYSTEM_ERROR, e);
+        }
+        if (!endpoint_from_native(a, out))
+          return fail(R::SOCKET_ENDPOINT_SYSTEM_ERROR);
+        // An unbound socket reports port 0: a bound one never does
+        if (!remote && out->port == 0)
+          return fail(R::SOCKET_ENDPOINT_NONE);
+        return {};
+      }
+
+      status<socket_option_result> platform_socket_set_buffer_sizes(
+          socket_handle s, const socket_buffer_sizes& wanted,
+          socket_buffer_sizes* granted) noexcept
+      {
+        using R = socket_option_result;
+        if (wanted.send != 0
+            && !set_int(
+                s.native, SOL_SOCKET, SO_SNDBUF, static_cast<int>(wanted.send)))
+          return fail(R::SOCKET_OPTION_SYSTEM_ERROR, errno);
+        if (wanted.receive != 0
+            && !set_int(
+                s.native, SOL_SOCKET, SO_RCVBUF, static_cast<int>(wanted.receive)))
+          return fail(R::SOCKET_OPTION_SYSTEM_ERROR, errno);
+        int send    = 0;
+        int receive = 0;
+        if (!get_int(s.native, SOL_SOCKET, SO_SNDBUF, &send)
+            || !get_int(s.native, SOL_SOCKET, SO_RCVBUF, &receive))
+          return fail(R::SOCKET_OPTION_SYSTEM_ERROR, errno);
+        granted->send    = static_cast<uint32_t>(send);
+        granted->receive = static_cast<uint32_t>(receive);
+        return {};
+      }
+
+      status<socket_option_result> platform_socket_set_no_delay(
+          socket_handle s, bool on) noexcept
+      {
+        return set_option(s.native, IPPROTO_TCP, TCP_NODELAY, on ? 1 : 0);
+      }
+
+      status<socket_option_result> platform_socket_set_unsent_limit(
+          socket_handle s, uint32_t bytes) noexcept
+      {
+        // No limit: Linux stores an unsigned value whose default is
+        // UINT32_MAX (-1 as an int); Apple turns the limit off for 0
+        int value = bytes > INT32_MAX ? INT32_MAX : static_cast<int>(bytes);
+        if (bytes == UINT32_MAX)
+          value = OSPRIM_OS_APPLE ? 0 : -1;
+        return set_option(s.native, IPPROTO_TCP, TCP_NOTSENT_LOWAT, value);
+      }
+
+      status<socket_option_result> platform_socket_set_broadcast(
+          socket_handle s, bool on) noexcept
+      {
+        return set_option(s.native, SOL_SOCKET, SO_BROADCAST, on ? 1 : 0);
+      }
+
+      status<socket_option_result> platform_socket_set_dont_fragment(
+          socket_handle s, bool on) noexcept
+      {
+        const bool v4 = s.family != socket_family::SOCKET_FAMILY_IPV6_ONLY;
+        const bool v6 = s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY;
+#if OSPRIM_OS_APPLE
+        if (v6)
+        {
+          const auto r =
+              set_option(s.native, IPPROTO_IPV6, IPV6_DONTFRAG, on ? 1 : 0);
+          if (!r.ok())
+            return r;
+        }
+        if (v4)
+          return set_option(s.native, IPPROTO_IP, IP_DONTFRAG, on ? 1 : 0);
+#else
+        if (v6)
+        {
+          const auto r = set_option(
+              s.native, IPPROTO_IPV6, IPV6_MTU_DISCOVER,
+              on ? IPV6_PMTUDISC_PROBE : IPV6_PMTUDISC_DONT);
+          if (!r.ok())
+            return r;
+        }
+        if (v4)
+          return set_option(
+              s.native, IPPROTO_IP, IP_MTU_DISCOVER,
+              on ? IP_PMTUDISC_PROBE : IP_PMTUDISC_DONT);
+#endif
+        return {};
+      }
+
+      status<socket_option_result> platform_socket_set_load_balance_group(
+          socket_handle s, bool on) noexcept
+      {
+#if OSPRIM_OS_APPLE
+        (void)s;
+        (void)on;
+        return fail(socket_option_result::SOCKET_OPTION_UNSUPPORTED);
+#else
+        return set_option(s.native, SOL_SOCKET, SO_REUSEPORT, on ? 1 : 0);
+#endif
+      }
+
+      status<socket_option_result> platform_socket_set_shared_port(
+          socket_handle s, bool on) noexcept
+      {
+#if OSPRIM_OS_APPLE
+        return set_option(s.native, SOL_SOCKET, SO_REUSEPORT, on ? 1 : 0);
+#else
+        return set_option(s.native, SOL_SOCKET, SO_REUSEADDR, on ? 1 : 0);
+#endif
+      }
+    } // namespace detail
+  } // namespace v0_1
+} // namespace osprim

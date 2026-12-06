@@ -1,0 +1,145 @@
+/*****************************************************************/ /**
+ * @file   socket.cpp
+ * @brief  Sockets: argument checks, address family checks and tracking.
+ * The OS calls live in socket_posix.cpp and socket_windows.cpp.
+ *********************************************************************/
+#include "internal.hpp"
+
+namespace osprim
+{
+  inline namespace v0_1
+  {
+    namespace
+    {
+      bool is_stream(socket_handle s) noexcept
+      {
+        return s.kind == socket_kind::SOCKET_KIND_STREAM;
+      }
+    } // namespace
+
+    namespace detail
+    {
+      status<initialize_result> socket_initialize() noexcept
+      {
+        return platform_socket_initialize();
+      }
+
+      void socket_deinitialize() noexcept
+      {
+        platform_socket_deinitialize();
+      }
+    } // namespace detail
+
+    /*****************************/
+    /* OPENING                   */
+    /*****************************/
+
+    status<socket_open_result> socket_open(
+        const socket_desc& desc, socket_handle& out,
+        std::source_location loc) noexcept
+    {
+      native_socket_t native{};
+      const status<socket_open_result> s =
+          detail::platform_socket_open(desc, &native);
+      if (!s.ok())
+        return s;
+      out = socket_handle{native, desc.kind, desc.family};
+      detail::track_open(detail::SOCKET_TRACK_TYPE, detail::socket_key(native), loc);
+      return s;
+    }
+
+    void socket_close(socket_handle s, bool abort, std::source_location loc) noexcept
+    {
+      detail::track_close(
+          detail::SOCKET_TRACK_TYPE, detail::socket_key(s.native), loc);
+      detail::platform_socket_close(s, abort && is_stream(s));
+    }
+
+    /*****************************/
+    /* ADDRESSES OF A SOCKET     */
+    /*****************************/
+
+    status<socket_bind_result> socket_bind(
+        socket_handle s, const ip_endpoint& ep) noexcept
+    {
+      OSPRIM_ASSERT(ep.reserved == 0, "osprim::socket_bind: reserved must be 0");
+      if (!detail::ip_fits_family(ep, s.family))
+        return {
+            socket_bind_result::SOCKET_BIND_WRONG_FAMILY,
+            native_error_kind::NATIVE_ERROR_NONE, 0};
+      return detail::platform_socket_bind(s, ep);
+    }
+
+    status<socket_endpoint_result> socket_local_endpoint(
+        socket_handle s, ip_endpoint& out) noexcept
+    {
+      return detail::platform_socket_endpoint(s, false, &out);
+    }
+
+    status<socket_endpoint_result> socket_remote_endpoint(
+        socket_handle s, ip_endpoint& out) noexcept
+    {
+      return detail::platform_socket_endpoint(s, true, &out);
+    }
+
+    /*****************************/
+    /* OPTIONS                   */
+    /*****************************/
+
+    status<socket_option_result> socket_set_buffer_sizes(
+        socket_handle s, const socket_buffer_sizes& wanted,
+        socket_buffer_sizes& granted) noexcept
+    {
+      OSPRIM_ASSERT(
+          wanted.send <= INT32_MAX && wanted.receive <= INT32_MAX,
+          "osprim::socket_set_buffer_sizes: size above INT32_MAX");
+      return detail::platform_socket_set_buffer_sizes(s, wanted, &granted);
+    }
+
+    status<socket_option_result> socket_set_no_delay(
+        socket_handle s, bool on) noexcept
+    {
+      OSPRIM_ASSERT(
+          is_stream(s), "osprim::socket_set_no_delay: STREAM sockets only");
+      return detail::platform_socket_set_no_delay(s, on);
+    }
+
+    status<socket_option_result> socket_set_unsent_limit(
+        socket_handle s, uint32_t bytes) noexcept
+    {
+      OSPRIM_ASSERT(
+          is_stream(s), "osprim::socket_set_unsent_limit: STREAM sockets only");
+      return detail::platform_socket_set_unsent_limit(s, bytes);
+    }
+
+    status<socket_option_result> socket_set_broadcast(
+        socket_handle s, bool on) noexcept
+    {
+      OSPRIM_ASSERT(
+          !is_stream(s), "osprim::socket_set_broadcast: DATAGRAM sockets only");
+      return detail::platform_socket_set_broadcast(s, on);
+    }
+
+    status<socket_option_result> socket_set_dont_fragment(
+        socket_handle s, bool on) noexcept
+    {
+      OSPRIM_ASSERT(
+          !is_stream(s), "osprim::socket_set_dont_fragment: DATAGRAM sockets only");
+      return detail::platform_socket_set_dont_fragment(s, on);
+    }
+
+    status<socket_option_result> socket_set_load_balance_group(
+        socket_handle s, bool on) noexcept
+    {
+      return detail::platform_socket_set_load_balance_group(s, on);
+    }
+
+    status<socket_option_result> socket_set_shared_port(
+        socket_handle s, bool on) noexcept
+    {
+      OSPRIM_ASSERT(
+          !is_stream(s), "osprim::socket_set_shared_port: DATAGRAM sockets only");
+      return detail::platform_socket_set_shared_port(s, on);
+    }
+  } // namespace v0_1
+} // namespace osprim

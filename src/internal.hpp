@@ -18,6 +18,7 @@
 #include <osprim/path.hpp>
 #include <osprim/power.hpp>
 #include <osprim/region.hpp>
+#include <osprim/socket.hpp>
 #include <osprim/thread.hpp>
 #include <osprim/topology.hpp>
 #include <osprim/wait.hpp>
@@ -690,6 +691,80 @@ namespace osprim
       void platform_async_io_cancel(async_io_queue& q, async_io_op& op) noexcept;
       void platform_async_io_wake(async_io_queue& q) noexcept;
 #endif
+
+      /*****************************/
+      /* SOCKETS                   */
+      /*****************************/
+
+      inline constexpr const char* SOCKET_TRACK_TYPE = "socket";
+
+      /// @brief The native socket as a tracking key.
+      inline uint64_t socket_key(native_socket_t native) noexcept
+      {
+#if OSPRIM_OS_WINDOWS
+        return static_cast<uint64_t>(native);
+#else
+        return static_cast<uint64_t>(static_cast<int64_t>(native));
+#endif
+      }
+
+      /// @brief True if `a` is IPv4-mapped (::ffff:a.b.c.d).
+      inline bool ip_is_v4_mapped(const uint8_t (&a)[16]) noexcept
+      {
+        for (size_t i = 0; i < 10; ++i)
+          if (a[i] != 0)
+            return false;
+        return a[10] == 0xff && a[11] == 0xff;
+      }
+
+      /// @brief Whether `ep` suits a socket of family `f`.
+      inline bool ip_fits_family(const ip_endpoint& ep, socket_family f) noexcept
+      {
+        switch (f)
+        {
+        case socket_family::SOCKET_FAMILY_IPV4_ONLY:
+          return ip_is_v4_mapped(ep.address);
+        case socket_family::SOCKET_FAMILY_IPV6_ONLY:
+          return !ip_is_v4_mapped(ep.address);
+        default:
+          return true;
+        }
+      }
+
+      /// @brief Starts the socket backend (Windows: WSAStartup).
+      status<initialize_result> socket_initialize() noexcept;
+      /// @brief Stops the socket backend (Windows: WSACleanup).
+      void socket_deinitialize() noexcept;
+
+      // Implemented by the platform source (socket_posix.cpp,
+      // socket_windows.cpp). Arguments are validated by socket.cpp.
+
+      status<initialize_result> platform_socket_initialize() noexcept;
+      void platform_socket_deinitialize() noexcept;
+      status<socket_open_result> platform_socket_open(
+          const socket_desc& desc, native_socket_t* out) noexcept;
+      void platform_socket_close(socket_handle s, bool abort) noexcept;
+      /// @param ep Fits the socket's family
+      status<socket_bind_result> platform_socket_bind(
+          socket_handle s, const ip_endpoint& ep) noexcept;
+      /// @param remote false: the local endpoint
+      status<socket_endpoint_result> platform_socket_endpoint(
+          socket_handle s, bool remote, ip_endpoint* out) noexcept;
+      status<socket_option_result> platform_socket_set_buffer_sizes(
+          socket_handle s, const socket_buffer_sizes& wanted,
+          socket_buffer_sizes* granted) noexcept;
+      status<socket_option_result> platform_socket_set_no_delay(
+          socket_handle s, bool on) noexcept;
+      status<socket_option_result> platform_socket_set_unsent_limit(
+          socket_handle s, uint32_t bytes) noexcept;
+      status<socket_option_result> platform_socket_set_broadcast(
+          socket_handle s, bool on) noexcept;
+      status<socket_option_result> platform_socket_set_dont_fragment(
+          socket_handle s, bool on) noexcept;
+      status<socket_option_result> platform_socket_set_load_balance_group(
+          socket_handle s, bool on) noexcept;
+      status<socket_option_result> platform_socket_set_shared_port(
+          socket_handle s, bool on) noexcept;
 
       /*****************************/
       /* WAIT                      */

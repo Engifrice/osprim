@@ -13,6 +13,7 @@
 #include <osprim/platform.hpp>
 #include <osprim/power.hpp>
 #include <osprim/region.hpp>
+#include <osprim/socket.hpp>
 #include <osprim/thread.hpp>
 #include <osprim/topology.hpp>
 #include <osprim/wait.hpp>

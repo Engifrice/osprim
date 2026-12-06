@@ -389,6 +389,18 @@ namespace osprim
       detail::topology_initialize();
       detail::file_initialize();
 
+      const status<initialize_result> sockets = detail::socket_initialize();
+      if (!sockets.ok())
+      {
+        detail::file_deinitialize();
+        detail::power_deinitialize();
+#if OSPRIM_TRACKING
+        if (g_lib.tracking)
+          registry_deinitialize();
+#endif
+        return sockets;
+      }
+
       g_lib.initialized = true;
       return {};
     }
@@ -402,6 +414,7 @@ namespace osprim
 #endif
       detail::power_deinitialize();
       detail::file_deinitialize();
+      detail::socket_deinitialize();
       g_lib = library_state{};
     }
   } // namespace v0_1

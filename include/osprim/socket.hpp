@@ -1,0 +1,311 @@
+/*****************************************************************/ /**
+ * @file   socket.hpp
+ * @brief  Sockets: UDP and TCP over IPv4 and IPv6. Opening, binding,
+ * endpoints and options.
+ *
+ * Which function do I need?
+ *
+ * | Goal                                         | Use                                     |
+ * |----------------------------------------------|-----------------------------------------|
+ * | Open a UDP or TCP socket                     | socket_open()                           |
+ * | Choose the local address and port            | socket_bind()                           |
+ * | Read the bound address or the peer's         | socket_local_endpoint(),                |
+ * |                                              | socket_remote_endpoint()                |
+ * | Size the OS buffers                          | socket_set_buffer_sizes()               |
+ * | Send small TCP writes at once                | socket_set_no_delay()                   |
+ * | Bound how much TCP data waits unsent         | socket_set_unsent_limit()               |
+ * | Send UDP broadcasts                          | socket_set_broadcast()                  |
+ * | Probe the path MTU                           | socket_set_dont_fragment()              |
+ * | Spread a port's traffic over sockets         | socket_set_load_balance_group()         |
+ * | Several programs on one UDP port             | socket_set_shared_port()                |
+ * | Call a platform API on the socket            | socket_native()                         |
+ *
+ * Rules:
+ * - A socket_handle is the native socket plus its kind and family, kept so
+ *   that addresses are converted without asking the OS. It is trivially
+ *   copyable; copies name the same socket. The library keeps no state for
+ *   it outside handle tracking.
+ * - Every socket is opened non-blocking and is never inherited by child
+ *   processes (Apple has no atomic close-on-exec for sockets: a fork in
+ *   another thread between the two calls can still inherit it).
+ * - Any number of threads may use the same socket at once. Closing a
+ *   socket while another thread uses it is undefined.
+ * - Applied to every socket, so every OS behaves the same:
+ *   - Windows: overlapped (usable with I/O completion ports);
+ *   - Windows UDP: a stray ICMP "port unreachable" or "TTL expired" does
+ *     not fail later receives (SIO_UDP_CONNRESET, SIO_UDP_NETRESET off);
+ *   - Apple: no SIGPIPE when writing to a closed connection
+ *     (SO_NOSIGPIPE; Linux and Android pass MSG_NOSIGNAL on every send);
+ *   - TCP, POSIX: SO_REUSEADDR, so a server restarts on its port while old
+ *     connections are in TIME_WAIT;
+ *   - TCP, Windows: SO_EXCLUSIVEADDRUSE, so no other program can bind the
+ *     same port and steal connections.
+ * - Options apply to one socket and can be set at any time, unless their
+ *   documentation says "before socket_bind()".
+ * - Windows: Winsock is started by initialize() and stopped by
+ *   deinitialize(); callers never call WSAStartup.
+ *********************************************************************/
+#ifndef OSPRIM_SOCKET_HPP
+#define OSPRIM_SOCKET_HPP
+
+#include <osprim/base.hpp>
+#include <osprim/platform.hpp>
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <source_location>
+
+namespace osprim
+{
+  inline namespace v0_1
+  {
+    /*****************************/
+    /* ADDRESSES                 */
+    /*****************************/
+
+    /// @brief An IPv4 or IPv6 address and port. 24 bytes with no hidden
+    /// padding: compare and hash it as raw bytes.
+    ///
+    /// - IPv4 addresses are stored IPv4-mapped (::ffff:a.b.c.d), the form a
+    ///   dual-stack socket reports for IPv4 peers. "Any IPv4 address" is
+    ///   ::ffff:0.0.0.0; "any IPv6 address" is ::.
+    /// - `scope_id` is the interface index of a link-local IPv6 address
+    ///   (fe80::/10), needed to reply to such a peer; 0 otherwise.
+    struct ip_endpoint
+    {
+      /// @brief Network byte order (as written: 127.0.0.1 is ...ff ff 7f 00 00 01)
+      uint8_t address[16];
+      /// @brief Host byte order; 0 in socket_bind(): any free port
+      uint16_t port;
+      /// @brief Always 0
+      uint16_t reserved;
+      uint32_t scope_id;
+
+      friend constexpr bool operator==(
+          const ip_endpoint&, const ip_endpoint&) noexcept = default;
+    };
+
+    /*****************************/
+    /* HANDLES                   */
+    /*****************************/
+
+#if OSPRIM_OS_WINDOWS
+    /// @brief Native socket: a SOCKET.
+    using native_socket_t = uintptr_t;
+#else
+    /// @brief Native socket: a file descriptor.
+    using native_socket_t = int;
+#endif
+
+    /// @brief What the socket carries.
+    enum class socket_kind : uint8_t
+    {
+      SOCKET_KIND_DATAGRAM, ///< UDP
+      SOCKET_KIND_STREAM,   ///< TCP
+    };
+
+    /// @brief Which addresses the socket uses.
+    ///
+    /// | family    | addresses accepted and reported                       |
+    /// |-----------|-------------------------------------------------------|
+    /// | IPV6_DUAL | IPv6, and IPv4 as IPv4-mapped (one socket for both)   |
+    /// | IPV6_ONLY | IPv6 only (IPv4-mapped refused: WRONG_FAMILY)         |
+    /// | IPV4_ONLY | IPv4-mapped only (IPv6 refused: WRONG_FAMILY)         |
+    ///
+    /// IPV6_DUAL and IPV6_ONLY fail with FAMILY_UNSUPPORTED on machines
+    /// with IPv6 disabled: falling back to IPV4_ONLY is the caller's choice.
+    enum class socket_family : uint8_t
+    {
+      SOCKET_FAMILY_IPV6_DUAL,
+      SOCKET_FAMILY_IPV6_ONLY,
+      SOCKET_FAMILY_IPV4_ONLY,
+    };
+
+    /// @brief An open socket. Holds no valid value until a successful
+    /// socket_open().
+    struct socket_handle
+    {
+      native_socket_t native;
+      socket_kind kind;
+      socket_family family;
+    };
+
+    /// @brief The native socket, for platform calls. Ownership stays with
+    /// `s`: do not close it.
+    constexpr native_socket_t socket_native(socket_handle s) noexcept
+    {
+      return s.native;
+    }
+
+    /*****************************/
+    /* OPENING                   */
+    /*****************************/
+
+    /// @brief Parameters of socket_open().
+    struct socket_desc
+    {
+      socket_kind kind     = socket_kind::SOCKET_KIND_DATAGRAM;
+      socket_family family = socket_family::SOCKET_FAMILY_IPV6_DUAL;
+      /// @brief Windows Registered I/O (WSA_FLAG_REGISTERED_IO). Refused
+      /// elsewhere (UNSUPPORTED).
+      bool registered_io = false;
+    };
+
+    /// @brief Result of socket_open().
+    enum class socket_open_result : uint8_t
+    {
+      SOCKET_OPEN_OK,
+      SOCKET_OPEN_FAMILY_UNSUPPORTED, ///< IPv6 (or IPv4) disabled on this machine
+      SOCKET_OPEN_UNSUPPORTED,        ///< registered_io outside Windows
+      SOCKET_OPEN_ACCESS_DENIED, ///< Android: no INTERNET permission; sandbox rules
+      SOCKET_OPEN_TOO_MANY_OPEN, ///< Process or system limit on open descriptors
+      SOCKET_OPEN_NO_RESOURCES,  ///< The OS is out of buffer memory
+      SOCKET_OPEN_SYSTEM_ERROR,  ///< Any other refusal (see native_code)
+    };
+
+    /// @brief Opens a socket (see Rules above for what is always applied).
+    OSPRIM_API status<socket_open_result> socket_open(
+        const socket_desc& desc, socket_handle& out,
+        std::source_location loc = std::source_location::current()) noexcept;
+
+    /// @brief Closes the socket. Never blocks: unsent TCP data keeps being
+    /// sent in the background, and the connection closes normally.
+    /// `abort` resets a TCP connection instead (the peer sees a reset, and
+    /// unsent data is dropped); ignored for UDP. Operations in flight on the
+    /// socket are cancelled. Close errors are not reported.
+    /// @pre Open, and no other thread using it
+    OSPRIM_API void socket_close(
+        socket_handle s, bool abort,
+        std::source_location loc = std::source_location::current()) noexcept;
+
+    /*****************************/
+    /* ADDRESSES OF A SOCKET     */
+    /*****************************/
+
+    /// @brief Result of socket_bind().
+    enum class socket_bind_result : uint8_t
+    {
+      SOCKET_BIND_OK,
+      SOCKET_BIND_WRONG_FAMILY, ///< The address does not suit the socket's family
+      SOCKET_BIND_ADDRESS_IN_USE, ///< Another socket holds the port (or no free port is left)
+      SOCKET_BIND_ADDRESS_UNAVAILABLE, ///< The address is not one of this machine's
+      SOCKET_BIND_ACCESS_DENIED, ///< Port below 1024 without privilege (Linux, Android);
+      ///< Windows: port reserved by the system or held exclusively
+      SOCKET_BIND_SYSTEM_ERROR, ///< Any other refusal (see native_code)
+    };
+
+    /// @brief Gives the socket its local address and port (port 0: the OS
+    /// picks a free one; read it back with socket_local_endpoint()).
+    /// @pre Open, not bound yet; `ep.reserved` is 0
+    OSPRIM_API status<socket_bind_result> socket_bind(
+        socket_handle s, const ip_endpoint& ep) noexcept;
+
+    /// @brief Result of socket_local_endpoint() and socket_remote_endpoint().
+    enum class socket_endpoint_result : uint8_t
+    {
+      SOCKET_ENDPOINT_OK,
+      SOCKET_ENDPOINT_NONE,         ///< Local: not bound yet. Remote: not connected.
+      SOCKET_ENDPOINT_SYSTEM_ERROR, ///< Any other refusal (see native_code)
+    };
+
+    /// @brief The local address and port (after socket_bind(), or the ones
+    /// the OS chose at connect or first send).
+    /// @pre Open
+    OSPRIM_API status<socket_endpoint_result> socket_local_endpoint(
+        socket_handle s, ip_endpoint& out) noexcept;
+
+    /// @brief The peer's address and port (connected sockets only).
+    /// @pre Open
+    OSPRIM_API status<socket_endpoint_result> socket_remote_endpoint(
+        socket_handle s, ip_endpoint& out) noexcept;
+
+    /*****************************/
+    /* OPTIONS                   */
+    /*****************************/
+
+    /// @brief Result of the option setters.
+    enum class socket_option_result : uint8_t
+    {
+      SOCKET_OPTION_OK,
+      SOCKET_OPTION_UNSUPPORTED,  ///< This OS has no such option
+      SOCKET_OPTION_SYSTEM_ERROR, ///< Any other refusal (see native_code)
+    };
+
+    /// @brief Sizes of the OS send and receive buffers (bytes).
+    struct socket_buffer_sizes
+    {
+      uint32_t send;
+      uint32_t receive;
+    };
+
+    /// @brief Sets the OS buffer sizes; a size of 0 leaves that buffer
+    /// unchanged. `granted` receives the sizes the OS reports afterwards:
+    /// Linux and Android double the request (bookkeeping overhead counted)
+    /// and cap it at a system limit (net.core.wmem_max, rmem_max).
+    ///
+    /// TCP: Linux, Android and Windows size TCP buffers automatically, up
+    /// to several MiB; setting a size locks it and turns the automatic
+    /// sizing off for that buffer. A fixed 256 KiB receive buffer caps a
+    /// 100 ms connection at about 20 Mbit/s: leave TCP sizes alone unless
+    /// measured. UDP is never sized automatically: servers receiving many
+    /// packets per tick should raise the receive size.
+    /// @pre Open; each size <= INT32_MAX
+    OSPRIM_API status<socket_option_result> socket_set_buffer_sizes(
+        socket_handle s, const socket_buffer_sizes& wanted,
+        socket_buffer_sizes& granted) noexcept;
+
+    /// @brief Turns Nagle's algorithm off (true) or on (false; the OS
+    /// default): small writes leave at once instead of waiting to be merged
+    /// with later ones (TCP_NODELAY). Gather sends make it cheap to keep on
+    /// for latency-sensitive streams.
+    /// @pre Open, STREAM
+    OSPRIM_API status<socket_option_result> socket_set_no_delay(
+        socket_handle s, bool on) noexcept;
+
+    /// @brief Limits how many bytes may wait in the send buffer without
+    /// having been sent yet (TCP_NOTSENT_LOWAT): sends beyond it report
+    /// "would block", so fresh data is not queued behind stale data.
+    /// UINT32_MAX: no limit (the default). Linux, Android, Apple;
+    /// UNSUPPORTED on Windows.
+    /// @pre Open, STREAM
+    OSPRIM_API status<socket_option_result> socket_set_unsent_limit(
+        socket_handle s, uint32_t bytes) noexcept;
+
+    /// @brief Allows sending to broadcast addresses (SO_BROADCAST).
+    /// @pre Open, DATAGRAM
+    OSPRIM_API status<socket_option_result> socket_set_broadcast(
+        socket_handle s, bool on) noexcept;
+
+    /// @brief true: packets carry the "don't fragment" flag, and the OS
+    /// sends packets larger than its cached path MTU instead of refusing
+    /// them, so the path MTU can be probed (Linux, Android:
+    /// IP_PMTUDISC_PROBE; Windows: IP_DONTFRAGMENT; Apple: IP_DONTFRAG).
+    /// false: the OS may fragment large packets. Both IPv4 and IPv6 traffic
+    /// of a dual-stack socket are set.
+    /// @pre Open, DATAGRAM
+    OSPRIM_API status<socket_option_result> socket_set_dont_fragment(
+        socket_handle s, bool on) noexcept;
+
+    /// @brief Puts the socket in a group of sockets bound to the same
+    /// address and port, among which the kernel spreads incoming packets
+    /// (UDP) or connections (TCP), one thread per socket (SO_REUSEPORT on
+    /// Linux and Android). Every socket of the group must set it, from the
+    /// same user. UNSUPPORTED elsewhere (Apple's SO_REUSEPORT does not
+    /// spread traffic).
+    /// @pre Open, before socket_bind()
+    OSPRIM_API status<socket_option_result> socket_set_load_balance_group(
+        socket_handle s, bool on) noexcept;
+
+    /// @brief Lets several sockets bind the same UDP port, so that each
+    /// receives the multicast and broadcast packets sent to it (LAN
+    /// discovery run by several programs). Unicast packets reach only one
+    /// of them. Every socket sharing the port must set it (SO_REUSEADDR on
+    /// Linux, Android and Windows; SO_REUSEPORT on Apple).
+    /// @pre Open, DATAGRAM, before socket_bind()
+    OSPRIM_API status<socket_option_result> socket_set_shared_port(
+        socket_handle s, bool on) noexcept;
+  } // namespace v0_1
+} // namespace osprim
+
+#endif // !OSPRIM_SOCKET_HPP
