@@ -17,6 +17,7 @@ osprim provides **mechanism, not policy**: the lowest-level building blocks, wit
 | File              | `osprim/file.hpp`     | Open, positioned read and write, flush, size and identity, adoption of native handles, unbuffered I/O                                                          |
 | Region            | `osprim/region.hpp`   | Mapped regions of files                                                                                                                                        |
 | Async I/O         | `osprim/async_io.hpp` | Asynchronous reads and writes of regular files where the kernel performs them (I/O completion ports, io_uring): queues, batched submission, deadlines, wakes   |
+| Socket            | `osprim/socket.hpp`   | UDP and TCP sockets over IPv4 and IPv6: open, bind, endpoints, options                                                                                         |
 | Path              | `osprim/path.hpp`     | Directory handles and operations relative to them: entry information, create, remove, rename, symlink targets, listing, canonical paths, the current directory |
 | Dynamic libraries | `osprim/dynlib.hpp`   | Load by path or from the system, symbols, release                                                                                                              |
 | Platform          | `osprim/platform.hpp` | `OSPRIM_OS_*` and `OSPRIM_ARCH_*` macros                                                                                                                       |
