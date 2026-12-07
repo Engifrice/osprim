@@ -18,6 +18,10 @@
  *   gather pieces of up to SOCKET_BATCH_CHUNK records live on the stack.
  *   A send that stops partway is retried from the first unsent record, so
  *   the error returned is the one of that record.
+ * - traffic class: IP_TOS and IPV6_TCLASS (Linux, Android; a datagram's
+ *   ECN control message replaces the whole byte there, so it carries the
+ *   socket's byte too, read once per IP version per batch);
+ *   SO_NET_SERVICE_TYPE (Apple).
  * - extras: IP_PKTINFO (Linux) / IP_RECVPKTINFO (Apple) and
  *   IPV6_RECVPKTINFO; IP_RECVTOS and IPV6_RECVTCLASS; SO_TIMESTAMPNS (wall
  *   clock, Linux) / SO_TIMESTAMP_MONOTONIC (mach_absolute_time, Apple).
@@ -105,6 +109,9 @@
   #endif
   #ifndef SCM_TIMESTAMP_MONOTONIC
     #define SCM_TIMESTAMP_MONOTONIC 0x04
+  #endif
+  #ifndef SO_NET_SERVICE_TYPE
+    #define SO_NET_SERVICE_TYPE 0x1116
   #endif
 #endif
 
@@ -223,7 +230,8 @@ namespace osprim
       /// @brief The control data of one datagram to send (source address,
       /// ECN, segment size). @return Its size, 0 if the record needs none
       size_t fill_send_control(
-          const datagram_send& r, socket_family f, send_control* room) noexcept
+          const datagram_send& r, socket_family f, send_control* room, int fd,
+          detail::socket_class_cache& classes) noexcept
       {
         const bool local = !detail::ip_is_unspecified(r.local.address);
         if (!local && r.ecn == 0 && r.segment_size == 0)
@@ -247,7 +255,7 @@ namespace osprim
         }
         if (r.ecn != 0)
         {
-          const int value = r.ecn;
+          const int value = classes.get(fd, v4) | r.ecn;
           if (v4)
             push_control(room, &used, IPPROTO_IP, IP_TOS, &value, sizeof(value));
           else
@@ -383,8 +391,8 @@ namespace osprim
       /// @param pieces Room for pieces_of(r) entries
       void fill_send(
           msghdr& m, const datagram_send& r, socket_family f,
-          detail::native_address* address, iovec* pieces,
-          send_control* control) noexcept
+          detail::native_address* address, iovec* pieces, send_control* control,
+          int fd, detail::socket_class_cache& classes) noexcept
       {
         static char empty = 0;
         m                 = msghdr{};
@@ -402,7 +410,7 @@ namespace osprim
         }
         m.msg_iov    = pieces;
         m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(pieces_of(r));
-        const size_t control_size = fill_send_control(r, f, control);
+        const size_t control_size = fill_send_control(r, f, control, fd, classes);
         if (control_size != 0)
         {
           m.msg_control    = control->bytes;
@@ -919,6 +927,35 @@ namespace osprim
         return {};
       }
 
+      status<socket_option_result> platform_socket_set_traffic_class(
+          socket_handle s, traffic_class c, const ip_endpoint*, uint32_t&) noexcept
+      {
+        const size_t i = static_cast<size_t>(c);
+#if OSPRIM_OS_APPLE
+        // NET_SERVICE_TYPE_BE, _BK, _VI, _VO
+        static constexpr int SERVICE_TYPES[] = {0, 1, 3, 4};
+        return set_option(
+            s.native, SOL_SOCKET, SO_NET_SERVICE_TYPE, SERVICE_TYPES[i]);
+#else
+        // The DSCP values of Windows' traffic types, in the top six bits
+        static constexpr int DSCP[] = {0, 8, 40, 56};
+        const int byte              = DSCP[i] << 2;
+        if (s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY)
+        {
+          const auto r = set_option(s.native, IPPROTO_IPV6, IPV6_TCLASS, byte);
+          if (!r.ok())
+            return r;
+        }
+        if (ipv4_level(s.family))
+          return set_option(s.native, IPPROTO_IP, IP_TOS, byte);
+        return {};
+#endif
+      }
+
+      void platform_socket_clear_traffic_class(socket_handle, uint32_t) noexcept
+      {
+      }
+
       status<socket_option_result> platform_socket_set_load_balance_group(
           socket_handle s, bool on) noexcept
       {
@@ -1180,6 +1217,7 @@ namespace osprim
         native_address addresses[SOCKET_BATCH_CHUNK];
         iovec pieces[IOV_POOL];
         send_control controls[SOCKET_BATCH_CHUNK];
+        socket_class_cache classes;
 
         size_t done = 0;
         while (done < count)
@@ -1195,7 +1233,7 @@ namespace osprim
               break;
             fill_send(
                 header_of(msgs[n]), r, s.family, &addresses[n], pieces + used,
-                &controls[n]);
+                &controls[n], s.native, classes);
             used += pieces_of(r);
             ++n;
           }
@@ -1320,10 +1358,39 @@ namespace osprim
 
       void socket_datagram_send_header(
           msghdr& m, const datagram_send& r, socket_family f,
-          native_address* address, iovec* pieces,
-          socket_send_control* control) noexcept
+          native_address* address, iovec* pieces, socket_send_control* control,
+          int fd, socket_class_cache& classes) noexcept
       {
-        fill_send(m, r, f, address, pieces, control);
+        fill_send(m, r, f, address, pieces, control, fd, classes);
+      }
+
+      int socket_class_cache::get(int fd, bool v4) noexcept
+      {
+#if OSPRIM_OS_APPLE
+        (void)fd;
+        (void)v4;
+        return 0;
+#else
+        if (fd != socket)
+        {
+          socket  = fd;
+          byte[0] = -1;
+          byte[1] = -1;
+        }
+        int& b = byte[v4 ? 0 : 1];
+        if (b < 0)
+        {
+          int value      = 0;
+          socklen_t size = static_cast<socklen_t>(sizeof(value));
+          const int r =
+              v4 ? ::getsockopt(fd, IPPROTO_IP, IP_TOS, &value, &size)
+                 : ::getsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &value, &size);
+          if (r != 0)
+            value = 0; // unknown: ECN alone, as without a class
+          b = value & 0xfc;
+        }
+        return b;
+#endif
       }
 
       void socket_datagram_receive_header(

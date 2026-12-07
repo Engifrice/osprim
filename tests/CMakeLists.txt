@@ -88,6 +88,7 @@ add_executable(osprim_tests
   test_power.cpp
   test_topology.cpp
   test_file.cpp
+  test_net.cpp
   test_region.cpp
   test_rio.cpp
   test_socket.cpp

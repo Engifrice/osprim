@@ -16,6 +16,7 @@
 #include <osprim/dynlib.hpp>
 #include <osprim/file.hpp>
 #include <osprim/known_dir.hpp>
+#include <osprim/net.hpp>
 #include <osprim/path.hpp>
 #include <osprim/power.hpp>
 #include <osprim/region.hpp>
@@ -1067,6 +1068,12 @@ namespace osprim
           socket_handle s, bool on) noexcept;
       status<socket_option_result> platform_socket_set_dont_fragment(
           socket_handle s, bool on) noexcept;
+      status<socket_option_result> platform_socket_set_traffic_class(
+          socket_handle s, traffic_class c, const ip_endpoint* destination,
+          uint32_t& flow) noexcept;
+      /// @pre `flow` != 0 (Windows only returns such flows)
+      void platform_socket_clear_traffic_class(
+          socket_handle s, uint32_t flow) noexcept;
       status<socket_option_result> platform_socket_set_load_balance_group(
           socket_handle s, bool on) noexcept;
       status<socket_option_result> platform_socket_set_shared_port(
@@ -1232,6 +1239,47 @@ namespace osprim
           const rio_region& region, uint32_t offset, const rio_completion& c,
           datagram_receive& out) noexcept;
 #endif
+
+      /*****************************/
+      /* NETWORK INFORMATION       */
+      /*****************************/
+
+      /// @brief Counts a change on watch `slot` if it still holds the watch
+      /// of `generation` (OS callbacks may run after their watch ended).
+      void net_watch_notify(uint32_t slot, uint32_t generation) noexcept;
+
+      /// @brief Copies `size` bytes of UTF-8 to `out`, zero-terminated, cut
+      /// at a character boundary if too long.
+      void net_name_copy(
+          char (&out)[NET_INTERFACE_NAME_SIZE], const char* name,
+          size_t size) noexcept;
+
+      /// @brief An interface address as net_interfaces_query() returns it:
+      /// port 0, `scope_id` the interface for link-local IPv6 (0 otherwise),
+      /// no scope embedded in the address bytes (KAME stacks: Apple).
+      void net_address_finish(ip_endpoint& a, uint32_t interface_index) noexcept;
+
+      // Implemented by net_windows.cpp, net_posix.cpp (queries, resolution,
+      // Linux and Android watches) and net_apple.cpp (Apple watches).
+      // Arguments are validated by net.cpp.
+
+      status<net_interfaces_result> platform_net_interfaces_query(
+          net_interface* interfaces, size_t interface_capacity,
+          size_t& interface_count, net_interface_address* addresses,
+          size_t address_capacity, size_t& address_count) noexcept;
+      /// @brief Starts the OS source of a watch whose slot and generation
+      /// are set: fills `native` and `socket`.
+      status<net_watch_result> platform_net_watch_begin(
+          net_interfaces_watch& w) noexcept;
+      /// @brief Stops the OS source of a watch.
+      void platform_net_watch_end(const net_interfaces_watch& w) noexcept;
+#if OSPRIM_OS_LINUX
+      status<net_watch_result> platform_net_watch_process(
+          const net_interfaces_watch& w) noexcept;
+#endif
+      status<net_resolve_result> platform_net_resolve(
+          const char* name, size_t name_size, ip_endpoint* results, size_t capacity,
+          size_t& count) noexcept;
 
       /*****************************/
       /* READINESS QUEUES          */

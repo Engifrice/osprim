@@ -49,15 +49,42 @@ namespace osprim
       using socket_piece   = iovec;
 #endif
 
+#if !OSPRIM_OS_WINDOWS
+      /// @brief A socket's traffic class bytes (ECN bits cleared), read at
+      /// most once per IP version while one batch is built. On Linux, the
+      /// ECN control message of a datagram replaces the whole byte, so it
+      /// must carry the socket's class too. Starts over when the socket
+      /// changes. Apple keeps its class elsewhere (the service type): 0.
+      struct socket_class_cache
+      {
+        int socket  = -1;
+        int byte[2] = {-1, -1};
+
+        /// @brief The byte of the IPv4 (`v4`) or IPv6 traffic of `fd`
+        /// (socket_posix.cpp).
+        int get(int fd, bool v4) noexcept;
+      };
+#endif
+
       /// @brief The native header of one datagram to send: destination
       /// (none for the connected peer), pieces and control data.
       /// @param pieces Room for max(1, r.buffer_count) entries (an empty
       /// datagram is sent as one zero-length piece)
+      /// @param fd, classes (POSIX) The socket, and the cache of its class
+      /// shared by the headers of one batch
       /// @pre datagram_fits_family(r, f)
+#if OSPRIM_OS_WINDOWS
       void socket_datagram_send_header(
           socket_message& m, const datagram_send& r, socket_family f,
           native_address* address, socket_piece* pieces,
           socket_send_control* control) noexcept;
+#else
+      void socket_datagram_send_header(
+          socket_message& m, const datagram_send& r, socket_family f,
+          native_address* address, socket_piece* pieces,
+          socket_send_control* control, int fd,
+          socket_class_cache& classes) noexcept;
+#endif
 
       /// @brief The native header of one datagram to receive into `r.buffer`.
       void socket_datagram_receive_header(

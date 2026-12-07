@@ -76,6 +76,7 @@ namespace osprim
       NATIVE_ERROR_WIN32,       ///< Win32 GetLastError()
       NATIVE_ERROR_NT_STATUS,   ///< NTSTATUS
       NATIVE_ERROR_MACH_KERN,   ///< Mach kern_return_t
+      NATIVE_ERROR_GETADDRINFO, ///< An EAI_* value of getaddrinfo() (POSIX)
     };
 
     /// @brief Outcome of a fallible operation, returned by value.

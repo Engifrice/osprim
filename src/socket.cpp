@@ -155,6 +155,28 @@ namespace osprim
       return detail::platform_socket_set_shared_port(s, on);
     }
 
+    status<socket_option_result> socket_set_traffic_class(
+        socket_handle s, traffic_class c, const ip_endpoint* destination,
+        uint32_t& flow) noexcept
+    {
+      OSPRIM_ASSERT(
+          c <= traffic_class::TRAFFIC_CLASS_VOICE,
+          "osprim::socket_set_traffic_class: invalid class");
+      OSPRIM_ASSERT(
+          destination == nullptr
+              || (!is_stream(s) && detail::ip_fits_family(*destination, s.family)),
+          "osprim::socket_set_traffic_class: a destination is for DATAGRAM sockets, "
+          "in the socket's family");
+      flow = 0;
+      return detail::platform_socket_set_traffic_class(s, c, destination, flow);
+    }
+
+    void socket_clear_traffic_class(socket_handle s, uint32_t flow) noexcept
+    {
+      if (flow != 0)
+        detail::platform_socket_clear_traffic_class(s, flow);
+    }
+
     /*****************************/
     /* MULTICAST                 */
     /*****************************/

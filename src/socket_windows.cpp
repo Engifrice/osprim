@@ -18,6 +18,11 @@
  *   by initialize() (with AcceptEx, ConnectEx and GetAcceptExSockaddrs,
  *   for the completion queue); it reports a truncated datagram as
  *   WSAEMSGSIZE, with the buffer filled.
+ * - traffic class: qWAVE (qwave.dll, loaded at first use; one process-wide
+ *   handle closed by deinitialize(), which ends its flows): one
+ *   QOSAddSocketToFlow per destination of an unconnected UDP socket (none
+ *   for connected sockets), non-adaptive. IP_TOS is documented as not to
+ *   be used. ECN control messages (IP_ECN) only touch the ECN bits.
  * - extras: IP_PKTINFO / IPV6_PKTINFO, IP_RECVECN / IPV6_RECVECN, and
  *   SIO_TIMESTAMPING (build 20348+: the SO_TIMESTAMP control message holds
  *   QPC ticks). Sends set the source with IP_PKTINFO / IPV6_PKTINFO and
@@ -49,6 +54,8 @@
 
 #include <mstcpip.h>
 #include <mswsock.h>
+
+#include <atomic>
 
 // Values from the Windows SDK, for older headers (MinGW)
 #ifndef WSA_FLAG_NO_HANDLE_INHERIT
@@ -545,6 +552,111 @@ namespace osprim
           return ::WSAGetLastError();
         return 0;
       }
+
+      /*****************************/
+      /* TRAFFIC CLASS (qWAVE)     */
+      /*****************************/
+
+      // qos2.h, declared here: qwave.dll is loaded at first use (Windows
+      // Server lacks it unless its feature is installed).
+      struct qos_version
+      {
+        USHORT major;
+        USHORT minor;
+      };
+      using qos_create_handle_fn = BOOL(WINAPI*)(qos_version*, HANDLE*);
+      using qos_close_handle_fn  = BOOL(WINAPI*)(HANDLE);
+      /// @brief The traffic type is a QOS_TRAFFIC_TYPE (an enum); the flow
+      /// id a QOS_FLOWID (UINT32), 0 on input to create a flow.
+      using qos_add_socket_to_flow_fn =
+          BOOL(WINAPI*)(HANDLE, SOCKET, PSOCKADDR, int, DWORD, UINT32*);
+      using qos_remove_socket_from_flow_fn =
+          BOOL(WINAPI*)(HANDLE, SOCKET, UINT32, DWORD);
+      constexpr DWORD QOS_NON_ADAPTIVE_FLOW_FLAG = 0x00000002;
+
+      /// @brief qWAVE, set up by the first traffic class call and released
+      /// by deinitialize(). `error` is kept when it could not be set up.
+      struct qos_state
+      {
+        bool tried;
+        DWORD error;
+        HMODULE dll;
+        HANDLE handle;
+        qos_close_handle_fn close_handle;
+        qos_add_socket_to_flow_fn add_socket;
+        qos_remove_socket_from_flow_fn remove_socket;
+      };
+
+      qos_state g_qos{};
+      std::atomic_flag g_qos_lock; // clear (C++20)
+
+      /// @brief Held for a few loads and stores, and once for the setup.
+      struct qos_lock
+      {
+        qos_lock() noexcept
+        {
+          while (g_qos_lock.test_and_set(std::memory_order_acquire))
+            while (g_qos_lock.test(std::memory_order_relaxed))
+              yield_thread();
+        }
+        ~qos_lock() { g_qos_lock.clear(std::memory_order_release); }
+        qos_lock(const qos_lock&)            = delete;
+        qos_lock& operator=(const qos_lock&) = delete;
+      };
+
+      template<class F>
+      F qos_function(HMODULE dll, const char* name) noexcept
+      {
+        // GetProcAddress returns a generic function pointer
+        return reinterpret_cast<F>(
+            reinterpret_cast<void*>(::GetProcAddress(dll, name)));
+      }
+
+      /// @brief Sets qWAVE up once. @pre The lock is held
+      void qos_set_up() noexcept
+      {
+        if (g_qos.tried)
+          return;
+        g_qos.tried = true;
+        g_qos.dll =
+            ::LoadLibraryExW(L"qwave.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (g_qos.dll == nullptr)
+        {
+          g_qos.error = ::GetLastError();
+          return;
+        }
+        const auto create =
+            qos_function<qos_create_handle_fn>(g_qos.dll, "QOSCreateHandle");
+        g_qos.close_handle =
+            qos_function<qos_close_handle_fn>(g_qos.dll, "QOSCloseHandle");
+        g_qos.add_socket =
+            qos_function<qos_add_socket_to_flow_fn>(g_qos.dll, "QOSAddSocketToFlow");
+        g_qos.remove_socket = qos_function<qos_remove_socket_from_flow_fn>(
+            g_qos.dll, "QOSRemoveSocketFromFlow");
+        qos_version version{1, 0};
+        if (create == nullptr || g_qos.close_handle == nullptr
+            || g_qos.add_socket == nullptr || g_qos.remove_socket == nullptr)
+          g_qos.error = ERROR_PROC_NOT_FOUND;
+        else if (!create(&version, &g_qos.handle))
+          g_qos.error = ::GetLastError();
+        if (g_qos.error != 0)
+        {
+          g_qos.handle = nullptr;
+          ::FreeLibrary(g_qos.dll);
+          g_qos.dll = nullptr;
+        }
+      }
+
+      /// @brief Closes the handle (ending its flows) and unloads qWAVE.
+      void qos_release() noexcept
+      {
+        qos_lock lock;
+        if (g_qos.handle != nullptr)
+          g_qos.close_handle(g_qos.handle);
+        if (g_qos.dll != nullptr)
+          ::FreeLibrary(g_qos.dll);
+        g_qos = qos_state{};
+      }
     } // namespace
 
     namespace detail
@@ -566,6 +678,7 @@ namespace osprim
 
       void platform_socket_deinitialize() noexcept
       {
+        qos_release();
         g_ext = detail::socket_extensions{};
         ::WSACleanup();
       }
@@ -896,6 +1009,59 @@ namespace osprim
         if (s.family != socket_family::SOCKET_FAMILY_IPV6_ONLY)
           return set_option(s.native, IPPROTO_IP, IP_DONTFRAGMENT, on ? 1 : 0);
         return {};
+      }
+
+      status<socket_option_result> platform_socket_set_traffic_class(
+          socket_handle s, traffic_class c, const ip_endpoint* destination,
+          uint32_t& flow) noexcept
+      {
+        HANDLE handle                        = nullptr;
+        qos_add_socket_to_flow_fn add_socket = nullptr;
+        {
+          qos_lock lock;
+          qos_set_up();
+          if (g_qos.handle == nullptr)
+            return fail(
+                socket_option_result::SOCKET_OPTION_UNSUPPORTED,
+                static_cast<int>(g_qos.error));
+          handle     = g_qos.handle;
+          add_socket = g_qos.add_socket;
+        }
+        // QOSTrafficTypeBestEffort, Background, AudioVideo, Voice
+        static constexpr int TRAFFIC_TYPES[] = {0, 1, 3, 4};
+        native_address a;
+        sockaddr* to = nullptr;
+        if (destination != nullptr)
+        {
+          endpoint_to_native(*destination, s.family, &a);
+          to = &a.base;
+        }
+        UINT32 id = 0;
+        // Non-adaptive: no probing of the network, and several sockets may
+        // share a flow
+        if (!add_socket(
+                handle, as_socket(s.native), to,
+                TRAFFIC_TYPES[static_cast<size_t>(c)], QOS_NON_ADAPTIVE_FLOW_FLAG,
+                &id))
+          return fail(
+              socket_option_result::SOCKET_OPTION_SYSTEM_ERROR,
+              static_cast<int>(::GetLastError()));
+        flow = id;
+        return {};
+      }
+
+      void platform_socket_clear_traffic_class(
+          socket_handle s, uint32_t flow) noexcept
+      {
+        HANDLE handle                                = nullptr;
+        qos_remove_socket_from_flow_fn remove_socket = nullptr;
+        {
+          qos_lock lock;
+          handle        = g_qos.handle;
+          remove_socket = g_qos.remove_socket;
+        }
+        if (handle != nullptr)
+          remove_socket(handle, as_socket(s.native), flow, 0);
       }
 
       status<socket_option_result> platform_socket_set_load_balance_group(

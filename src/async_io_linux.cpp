@@ -863,6 +863,8 @@ namespace osprim
         size_t pieces_used    = 0;
         size_t headers_used   = 0;
         size_t addresses_used = 0;
+        // Class bytes of the socket of the last datagram send (ECN merging)
+        socket_class_cache classes;
 
         // Entries from chunk_tail on stand for ops[chunk_first, i)
         size_t i            = 0;
@@ -1032,7 +1034,7 @@ namespace osprim
               auto* n  = new (op.native) datagram_send_native{};
               detail::socket_datagram_send_header(
                   n->m, op.datagram, op.socket.family, &n->address,
-                  pieces + pieces_used, &n->control);
+                  pieces + pieces_used, &n->control, op.socket.native, classes);
               pieces_used += need_pieces;
               sqe->opcode   = OP_SENDMSG;
               sqe->fd       = op.socket.native;

@@ -43,7 +43,8 @@ namespace
           native_error_kind::NATIVE_ERROR_POSIX_ERRNO,
           native_error_kind::NATIVE_ERROR_WIN32,
           native_error_kind::NATIVE_ERROR_NT_STATUS,
-          native_error_kind::NATIVE_ERROR_MACH_KERN})
+          native_error_kind::NATIVE_ERROR_MACH_KERN,
+          native_error_kind::NATIVE_ERROR_GETADDRINFO})
       n += static_cast<int>(k);
     for (diagnostic_kind k :
          {diagnostic_kind::DIAGNOSTIC_HANDLE_LEAK,

@@ -1718,3 +1718,182 @@ TEST_CASE("datagrams: a connected UDP socket hears that its peer's port is close
   CHECK(n == 0);
   socket_close(tx.h, false);
 }
+
+/*****************************/
+/* TRAFFIC CLASS             */
+/*****************************/
+
+namespace
+{
+  constexpr traffic_class CLASS_VIDEO = traffic_class::TRAFFIC_CLASS_VIDEO;
+
+#if !OSPRIM_OS_WINDOWS
+  /// @brief The traffic class byte of one datagram received on `rx`, read
+  /// from the OS control message (osprim only reports its ECN bits); -1 if
+  /// nothing came within two seconds or no byte was reported.
+  /// @pre `rx` receives the ECN extra
+  int receive_class_byte(socket_handle rx)
+  {
+    using clock    = std::chrono::steady_clock;
+    const auto end = clock::now() + std::chrono::seconds(2);
+    while (clock::now() < end)
+    {
+      unsigned char data[16];
+      alignas(cmsghdr) unsigned char control[256];
+      iovec piece{data, sizeof(data)};
+      msghdr m{};
+      m.msg_iov        = &piece;
+      m.msg_iovlen     = 1;
+      m.msg_control    = control;
+      m.msg_controllen = sizeof(control);
+      if (::recvmsg(rx.native, &m, MSG_DONTWAIT) < 0)
+      {
+        REQUIRE((errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+      for (cmsghdr* c = CMSG_FIRSTHDR(&m); c != nullptr; c = CMSG_NXTHDR(&m, c))
+      {
+        // Linux names the IPv4 message IP_TOS, Apple IP_RECVTOS (one byte)
+        if (c->cmsg_level == IPPROTO_IP
+            && (c->cmsg_type == IP_TOS || c->cmsg_type == IP_RECVTOS))
+          return CMSG_DATA(c)[0];
+        if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_TCLASS)
+        {
+          int value = 0;
+          ::memcpy(&value, CMSG_DATA(c), sizeof(value));
+          return value;
+        }
+      }
+      return -1;
+    }
+    return -1;
+  }
+
+  /// @brief Sends one byte from `tx` to `to` with `ecn`.
+  void send_with_ecn(socket_handle tx, const ip_endpoint& to, uint8_t ecn)
+  {
+    const char byte           = 'c';
+    const socket_buffer piece = {&byte, 1};
+    datagram_send record      = one_piece(to, piece);
+    record.ecn                = ecn;
+    size_t sent               = 0;
+    REQUIRE(socket_send_datagrams(tx, &record, 1, sent).ok());
+    REQUIRE(sent == 1);
+  }
+#endif
+} // namespace
+
+TEST_CASE("socket: traffic class set and cleared")
+{
+  session s;
+  for (const socket_family family : {DUAL, V6, V4})
+  {
+    for (const socket_kind kind : {DATAGRAM, STREAM})
+    {
+      CAPTURE(static_cast<int>(family));
+      CAPTURE(static_cast<int>(kind));
+      socket_handle h{};
+      if (!open_socket(kind, family, h).ok())
+        continue; // IPv6 unsupported: reported by the open test
+      // Windows: an unconnected UDP socket names its destination
+      const ip_endpoint to = family == V6 ? ipv6_loopback(9) : ipv4(127, 0, 0, 1, 9);
+      const ip_endpoint* destination =
+          OSPRIM_OS_WINDOWS && kind == DATAGRAM ? &to : nullptr;
+      uint32_t flow = 7;
+      const auto r  = socket_set_traffic_class(h, CLASS_VIDEO, destination, flow);
+      if (OSPRIM_OS_WINDOWS && !r.ok())
+      {
+        // No qWAVE (Windows Server without the feature), or a socket qWAVE
+        // refuses (TCP before connecting; dual-stack with an IPv4 peer)
+        note(
+            "qWAVE refused: family %d kind %d, result %d, native code %d",
+            static_cast<int>(family), static_cast<int>(kind),
+            static_cast<int>(r.result), r.native_code);
+        CHECK(flow == 0);
+        socket_close(h, false);
+        continue;
+      }
+      REQUIRE(r.ok());
+#if OSPRIM_OS_WINDOWS
+      CHECK(flow != 0);
+#elif OSPRIM_OS_APPLE
+      CHECK(flow == 0);
+      CHECK(raw_option(h, SOL_SOCKET, 0x1116 /* SO_NET_SERVICE_TYPE */) == 3);
+#else
+      CHECK(flow == 0);
+      if (family != V4)
+        CHECK(raw_option(h, IPPROTO_IPV6, IPV6_TCLASS) == 40 << 2);
+      if (family != V6)
+        CHECK(raw_option(h, IPPROTO_IP, IP_TOS) == 40 << 2);
+#endif
+      socket_clear_traffic_class(h, flow);
+      uint32_t none = 7;
+      CHECK(socket_set_traffic_class(
+                h, traffic_class::TRAFFIC_CLASS_BEST_EFFORT, destination, none)
+                .ok());
+      socket_clear_traffic_class(h, none);
+      socket_close(h, false);
+    }
+  }
+}
+
+#if !OSPRIM_OS_WINDOWS
+TEST_CASE("socket: traffic class kept by datagrams sent with ECN")
+{
+  session s;
+  struct path
+  {
+    socket_family tx_family;
+    socket_family rx_family;
+  };
+  // Apple: dual-stack sockets only take IPv6-level control messages (not
+  // covered)
+  const path paths[] = {
+      {V4, V4},
+      {V6, V6},
+  #if !OSPRIM_OS_APPLE
+      {DUAL, V4},
+  #endif
+  };
+  for (const path& p : paths)
+  {
+    CAPTURE(static_cast<int>(p.tx_family));
+    if (p.rx_family == V6 && !ipv6_loopback_available())
+      continue;
+    const ip_endpoint address =
+        p.rx_family == V6 ? ipv6_loopback() : ipv4(127, 0, 0, 1);
+    const bound_socket rx = udp_bind(p.rx_family, address);
+    datagram_extra granted{};
+    REQUIRE(socket_set_receive_extras(rx.h, EXTRA_ECN, granted).ok());
+    socket_handle tx{};
+    REQUIRE(open_socket(DATAGRAM, p.tx_family, tx).ok());
+    uint32_t flow = 0;
+    REQUIRE(socket_set_traffic_class(tx, CLASS_VIDEO, nullptr, flow).ok());
+
+    send_with_ecn(tx, rx.ep, 0);
+    const int plain = receive_class_byte(rx.h);
+    send_with_ecn(tx, rx.ep, 1);
+    const int marked = receive_class_byte(rx.h);
+    note(
+        "traffic class on loopback (tx family %d): 0x%02x without ECN, 0x%02x with "
+        "ECT(1)",
+        static_cast<int>(p.tx_family), plain, marked);
+    REQUIRE(plain >= 0);
+    REQUIRE(marked >= 0);
+    CHECK((marked & 3) == 1);
+  #if OSPRIM_OS_APPLE
+    // The DSCP Apple writes for a service type is its own choice, and
+    // loopback may not carry it: only check that ECN does not erase it
+    if ((plain & 0xfc) == 0)
+      note("Apple: no DSCP visible on loopback for the video service type");
+    CHECK((marked & 0xfc) == (plain & 0xfc));
+  #else
+    CHECK(plain == 40 << 2);
+    CHECK((marked & 0xfc) == 40 << 2);
+  #endif
+    socket_close(tx, false);
+    socket_close(rx.h, false);
+  }
+}
+#endif

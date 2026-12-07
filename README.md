@@ -23,6 +23,7 @@ osprim provides **mechanism, not policy**: the lowest-level building blocks, wit
 | Dynamic libraries | `osprim/dynlib.hpp`    | Load by path or from the system, symbols, release, the path of the module containing an address                                                                                  |
 | Socket            | `osprim/socket.hpp`    | UDP and TCP over IPv4 and IPv6: open, bind, options, multicast, connect, listen, accept, batched datagrams with extras and segmentation, gather and scatter streams              |
 | Readiness queue   | `osprim/socket_ready.hpp` | Which sockets became readable or writable (epoll, kqueue): batched watch, edge-triggered waits with deadlines, wakes                                                       |
+| Network information | `osprim/net.hpp`     | Interfaces and their addresses, change notifications, blocking name resolution through the OS resolver                                                                     |
 | Platform          | `osprim/platform.hpp`  | `OSPRIM_OS_*` and `OSPRIM_ARCH_*` macros                                                                                                                                         |
 
 `osprim/osprim.hpp` includes everything.
@@ -312,6 +313,22 @@ A `file_handle` is the native handle: no state outside handle tracking, free to 
 - **Waking:** a completion queue created with `wake` makes that async I/O queue's wait return early once per `rio_completion_queue_arm()`. Loop: dequeue until empty, arm, wait.
 - **Lifetimes:** a request queue lives as long as its socket; closing the socket aborts its requests (`CANCELED`). Destroy completion queues after dequeuing those, and deregister regions last.
 - Elsewhere `RIO_AVAILABLE` is false and creating anything returns `UNSUPPORTED`.
+
+## Network information
+
+| Goal                                                 | Use |
+| ---------------------------------------------------- | --- |
+| List the interfaces and their addresses              | `net_interfaces_query()` |
+| Learn that the network changed (Wi-Fi to cellular, cable out, VPN up) | `net_interfaces_watch_begin()`, wait on its counter, query again |
+| Linux: let a watch read its socket                   | `net_interfaces_watch_process()` |
+| Android, tests: count a change on every watch        | `net_interfaces_report_change()` |
+| Resolve a host name to addresses (blocking)          | `net_resolve()` |
+
+- **Queries** return totals whether or not the arrays fit (`TOO_SMALL`): query with capacities 0 for the sizes. Each interface's addresses are next to each other. Link-local IPv6 addresses carry their interface as `scope_id`.
+- **Watches** only count: the OS source increments the caller's counter and wakes its waiters, and the caller queries again. Up to `NET_INTERFACES_WATCH_MAX` at once. Once a watch ends, its counter is no longer touched, even by an OS callback still running.
+- **Sources:** Windows interface, address and route notifications; Linux a netlink socket the caller watches in a readiness queue (`NET_INTERFACES_WATCH_HAS_SOCKET`); Apple a path monitor, which also counts once at the start; Android none (apps may not bind netlink sockets since Android 11): the engine reports changes from a `ConnectivityManager.NetworkCallback`.
+- **Resolution** uses the OS resolver, so the hosts file, VPN split DNS, private DNS and NAT64 work as for other programs. On Apple, pass IPv4 literals through it too: on IPv6-only networks it synthesizes the IPv6 address. It blocks: run it on a thread of its own.
+- **Traffic class** (`socket_set_traffic_class()`, in `osprim/socket.hpp`): best effort, background, video or voice, with Windows' DSCP values on Windows, Linux and Android, and the service type on Apple. Mostly matters on Wi-Fi. Windows uses qWAVE: an unconnected UDP socket needs one flow per destination, and `socket_clear_traffic_class()` takes the returned flow id back (other platforms return 0). On Linux, a datagram's ECN value would replace the whole byte, so osprim adds the socket's class to it (one `getsockopt` per send batch that uses ECN).
 
 ## Paths and directories
 

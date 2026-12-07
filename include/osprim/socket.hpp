@@ -18,6 +18,8 @@
  * | Probe the path MTU                           | socket_set_dont_fragment()              |
  * | Spread a port's traffic over sockets         | socket_set_load_balance_group()         |
  * | Several programs on one UDP port             | socket_set_shared_port()                |
+ * | Mark traffic as voice, video or background   | socket_set_traffic_class(),             |
+ * | (Wi-Fi queues, DSCP)                         | socket_clear_traffic_class()            |
  * | Receive a multicast group                    | socket_multicast_join(),                |
  * |                                              | socket_multicast_leave()                |
  * | Choose how multicast packets leave           | socket_set_multicast_interface(),       |
@@ -333,6 +335,51 @@ namespace osprim
     /// @pre Open, DATAGRAM, before socket_bind()
     OSPRIM_API status<socket_option_result> socket_set_shared_port(
         socket_handle s, bool on) noexcept;
+
+    /// @brief What a socket's traffic is, for the network's queues. Mostly
+    /// matters on Wi-Fi, whose access points pick a queue from it; most of
+    /// the internet ignores it.
+    enum class traffic_class : uint8_t
+    {
+      TRAFFIC_CLASS_BEST_EFFORT, ///< The default
+      TRAFFIC_CLASS_BACKGROUND,  ///< Bulk transfers that should yield (downloads)
+      TRAFFIC_CLASS_VIDEO,       ///< Interactive video, game state
+      TRAFFIC_CLASS_VOICE,       ///< Voice chat
+    };
+
+    /// @brief Marks the socket's traffic with `c`. The DSCP values are the
+    /// ones Windows uses (0, 8, 40, 56), so Windows, Linux and Android mark
+    /// alike; datagrams sent with an ECN value keep the class.
+    ///
+    /// Platforms:
+    /// - Linux, Android: IP_TOS and IPV6_TCLASS (both on a dual-stack
+    ///   socket). `destination` is ignored; `flow` is set to 0.
+    /// - Apple: SO_NET_SERVICE_TYPE (the Wi-Fi queue; the DSCP written is
+    ///   the OS's choice). `destination` is ignored; `flow` is set to 0.
+    /// - Windows: a qWAVE flow (qwave.dll, loaded at initialize(); absent
+    ///   on Windows Server unless its feature is installed: UNSUPPORTED).
+    ///   An unconnected UDP socket needs one flow per destination; a
+    ///   connected or TCP socket passes no destination. `flow` receives the
+    ///   flow's id, for socket_clear_traffic_class(). Windows may still
+    ///   leave packets unmarked, as its QoS policy decides.
+    /// @param destination The peer the class applies to, on Windows for an
+    /// unconnected DATAGRAM socket only (nullptr otherwise)
+    /// @param flow Receives the id to pass to socket_clear_traffic_class()
+    /// (0 if there is nothing to clear)
+    /// @pre Open; `destination` null, or an address of the socket's family
+    /// on a DATAGRAM socket; on Windows, at most one flow per destination
+    /// (clear it before setting another class)
+    OSPRIM_API status<socket_option_result> socket_set_traffic_class(
+        socket_handle s, traffic_class c, const ip_endpoint* destination,
+        uint32_t& flow) noexcept;
+
+    /// @brief Ends the class set with `flow` (Windows: removes the socket
+    /// from that flow; call it before closing the socket, or the flow
+    /// lives until deinitialize()). Does nothing for flow 0, which every
+    /// other platform returns: there, set TRAFFIC_CLASS_BEST_EFFORT to
+    /// unmark the socket.
+    OSPRIM_API void socket_clear_traffic_class(
+        socket_handle s, uint32_t flow) noexcept;
 
     /*****************************/
     /* MULTICAST                 */
