@@ -1302,8 +1302,18 @@ TEST_CASE("multicast: interface and hops")
     socket_handle h{};
     if (!open_socket(DATAGRAM, family, h).ok())
       continue; // IPv6 unsupported: reported by the open test
-    CHECK(socket_set_multicast_interface(h, 0).ok());
-    REQUIRE(socket_set_multicast_hops(h, 3).ok());
+    const auto i = socket_set_multicast_interface(h, 0);
+    if (!i.ok())
+      note(
+          "multicast interface 0 refused: result %d, native code %d",
+          static_cast<int>(i.result), i.native_code);
+    CHECK(i.ok());
+    const auto hops = socket_set_multicast_hops(h, 3);
+    if (!hops.ok())
+      note(
+          "multicast hops refused: result %d, native code %d",
+          static_cast<int>(hops.result), hops.native_code);
+    REQUIRE(hops.ok());
     if (family == V4)
       CHECK(raw_option(h, IPPROTO_IP, IP_MULTICAST_TTL) == 3);
     else

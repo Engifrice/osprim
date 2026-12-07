@@ -701,13 +701,39 @@ namespace osprim
           socket_handle s, const ip_endpoint& group, uint32_t interface_index,
           bool join) noexcept
       {
-        using R = socket_multicast_result;
-        group_req request;
-        const int level = multicast_request(group, interface_index, &request);
-        if (::setsockopt(
-                s.native, level, join ? MCAST_JOIN_GROUP : MCAST_LEAVE_GROUP,
-                &request, sizeof(request))
-            == 0)
+        using R  = socket_multicast_result;
+        int done = -1;
+#if OSPRIM_OS_APPLE
+        // Apple's MCAST_JOIN_GROUP refuses interface 0: the older requests
+        // let the kernel pick the interface from its routes
+        if (interface_index == 0 && ip_is_v4_mapped(group.address))
+        {
+          ip_mreq request{};
+          ::memcpy(&request.imr_multiaddr, group.address + 12, 4);
+          request.imr_interface.s_addr = htonl(INADDR_ANY);
+          done                         = ::setsockopt(
+              s.native, IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP,
+              &request, sizeof(request));
+        }
+        else if (interface_index == 0)
+        {
+          ipv6_mreq request{};
+          ::memcpy(&request.ipv6mr_multiaddr, group.address, 16);
+          request.ipv6mr_interface = 0;
+          done                     = ::setsockopt(
+              s.native, IPPROTO_IPV6, join ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP,
+              &request, sizeof(request));
+        }
+        else
+#endif
+        {
+          group_req request;
+          const int level = multicast_request(group, interface_index, &request);
+          done            = ::setsockopt(
+              s.native, level, join ? MCAST_JOIN_GROUP : MCAST_LEAVE_GROUP, &request,
+              sizeof(request));
+        }
+        if (done == 0)
           return {};
         const int e = errno;
         switch (e)
@@ -734,10 +760,26 @@ namespace osprim
       {
         if (s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY)
         {
-          const unsigned int index = interface_index;
-          if (::setsockopt(
-                  s.native, IPPROTO_IPV6, IPV6_MULTICAST_IF, &index, sizeof(index))
-              != 0)
+          unsigned int index = interface_index;
+#if OSPRIM_OS_APPLE
+          // Apple refuses 0 here and has no way back to the default once
+          // an interface was chosen: 0 is only accepted while none was
+          if (index == 0)
+          {
+            socklen_t size = sizeof(index);
+            if (::getsockopt(
+                    s.native, IPPROTO_IPV6, IPV6_MULTICAST_IF, &index, &size)
+                != 0)
+              return fail(socket_option_result::SOCKET_OPTION_SYSTEM_ERROR, errno);
+            if (index != 0)
+              return fail(socket_option_result::SOCKET_OPTION_UNSUPPORTED);
+          }
+          else
+#endif
+              if (::setsockopt(
+                      s.native, IPPROTO_IPV6, IPV6_MULTICAST_IF, &index,
+                      sizeof(index))
+                  != 0)
             return fail(socket_option_result::SOCKET_OPTION_SYSTEM_ERROR, errno);
         }
         if (!ipv4_level(s.family))

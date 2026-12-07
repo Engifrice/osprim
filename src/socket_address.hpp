@@ -52,11 +52,19 @@ namespace osprim
         {
           out->v4.sin_family = AF_INET;
           out->v4.sin_port   = htons(ep.port);
+#if OSPRIM_OS_APPLE
+          // Calls taking an address argument fill the length in themselves;
+          // an address inside a structure (group_req) must carry it
+          out->v4.sin_len = sizeof(sockaddr_in);
+#endif
           ::memcpy(&out->v4.sin_addr, ep.address + 12, 4);
           return static_cast<socklen_t>(sizeof(sockaddr_in));
         }
         out->v6.sin6_family = AF_INET6;
         out->v6.sin6_port   = htons(ep.port);
+#if OSPRIM_OS_APPLE
+        out->v6.sin6_len = sizeof(sockaddr_in6);
+#endif
         ::memcpy(&out->v6.sin6_addr, ep.address, 16);
         out->v6.sin6_scope_id = ep.scope_id;
         return static_cast<socklen_t>(sizeof(sockaddr_in6));

@@ -362,6 +362,8 @@ namespace osprim
 
     /// @brief The interface multicast packets are sent on (0: the OS picks
     /// it from its routes, the default). Unicast traffic is unaffected.
+    /// Apple: once an interface was chosen for IPv6 traffic, going back to
+    /// 0 is UNSUPPORTED (the OS has no way back; open a new socket).
     /// Both IPv4 and IPv6 traffic of a dual-stack socket are set, except on
     /// Apple, which refuses IPv4-level options on IPv6 sockets: there a
     /// dual-stack socket only sets its IPv6 traffic.
