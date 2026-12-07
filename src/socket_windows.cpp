@@ -138,10 +138,9 @@ namespace osprim
 
       /// @brief Control data of one record (aligned for WSACMSGHDR).
       template<size_t N>
-      union control_room
+      struct control_room
       {
-        WSACMSGHDR align;
-        char bytes[N];
+        alignas(WSACMSGHDR) char bytes[N];
       };
       using receive_control = control_room<128>;
       using send_control    = control_room<96>;
@@ -268,6 +267,8 @@ namespace osprim
           {
             UINT64 ticks = 0;
             ::memcpy(&ticks, data, sizeof(ticks));
+            if (ticks == 0) // sent without a value (seen on loopback)
+              continue;
             r->received_at = timestamp_to_awake(now, static_cast<int64_t>(ticks));
             r->present |= datagram_extra::DATAGRAM_EXTRA_TIMESTAMP;
           }
@@ -563,10 +564,14 @@ namespace osprim
           socket_handle s, datagram_extra wanted, datagram_extra* granted) noexcept
       {
         const SOCKET sock = as_socket(s.native);
-        const bool v4     = s.family != socket_family::SOCKET_FAMILY_IPV6_ONLY;
-        const bool v6     = s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY;
-        int first_error   = 0;
-        const auto note   = [&](bool ok, bool* all) noexcept
+        // A dual-stack socket bound to an IPv4 address refuses IPv6-level
+        // options (WSAEINVAL): it only carries IPv4 traffic
+        const bool v4_bound = dual_bound_to_ipv4(s);
+        const bool v4       = s.family != socket_family::SOCKET_FAMILY_IPV6_ONLY;
+        const bool v6 =
+            s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY && !v4_bound;
+        int first_error = 0;
+        const auto note = [&](bool ok, bool* all) noexcept
         {
           if (!ok)
           {

@@ -932,12 +932,12 @@ TEST_CASE("datagram extras: choosing the source address")
   session s;
   const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
   const bound_udp tx = udp_bind(V4, ipv4(0, 0, 0, 0)); // any address
-#if OSPRIM_OS_APPLE
-  // Only 127.0.0.1 is configured on Apple's loopback interface
-  const ip_endpoint source = ipv4(127, 0, 0, 1);
-#else
-  // The whole 127.0.0.0/8 network is local on Linux and Windows
+#if OSPRIM_OS_LINUX || OSPRIM_OS_ANDROID
+  // The whole 127.0.0.0/8 network is a local source on Linux
   const ip_endpoint source = ipv4(127, 0, 0, 2);
+#else
+  // Apple and Windows only accept 127.0.0.1 as a loopback source
+  const ip_endpoint source = ipv4(127, 0, 0, 1);
 #endif
   char buffer[4]           = {};
   const datagram_receive r = round_trip(tx, rx, 0, source, buffer);

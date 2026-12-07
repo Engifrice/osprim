@@ -62,6 +62,30 @@ namespace osprim
         return static_cast<socklen_t>(sizeof(sockaddr_in6));
       }
 
+      /// @brief True if `s` is a dual-stack socket bound to an IPv4 address:
+      /// it only carries IPv4 traffic, and Windows refuses IPv6-level
+      /// options on it.
+      inline bool dual_bound_to_ipv4(socket_handle s) noexcept
+      {
+        if (s.family != socket_family::SOCKET_FAMILY_IPV6_DUAL)
+          return false;
+        native_address a;
+        socklen_t size = static_cast<socklen_t>(sizeof(a));
+#if OSPRIM_OS_WINDOWS
+        if (::getsockname(static_cast<SOCKET>(s.native), &a.base, &size) != 0)
+#else
+        if (::getsockname(s.native, &a.base, &size) != 0)
+#endif
+          return false; // Windows: not bound
+        if (a.base.sa_family == AF_INET)
+          return true;
+        if (a.base.sa_family != AF_INET6 || a.v6.sin6_port == 0)
+          return false;
+        uint8_t bytes[16];
+        ::memcpy(bytes, &a.v6.sin6_addr, 16);
+        return ip_is_v4_mapped(bytes);
+      }
+
       /// @brief An OS address as an ip_endpoint (IPv4 becomes IPv4-mapped).
       /// @return false if the address is neither IPv4 nor IPv6
       inline bool endpoint_from_native(

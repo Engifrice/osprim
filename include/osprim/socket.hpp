@@ -425,7 +425,10 @@ namespace osprim
     /// `granted` receives the extras now on. OK if every wanted extra is
     /// on; UNSUPPORTED if this OS lacks some of them (the others are on
     /// anyway; native_code is the first refusal). A dual-stack socket turns
-    /// them on for IPv4 and IPv6 traffic.
+    /// them on for IPv4 and IPv6 traffic; once bound to an IPv4 address it
+    /// only carries IPv4 traffic, and only gets the IPv4 options (Windows
+    /// refuses the IPv6 ones then): set the extras after socket_bind() or
+    /// before, either works.
     ///
     /// Timestamps are taken by the OS when the datagram arrives, and
     /// reported as the awake instant that was that long before the receive

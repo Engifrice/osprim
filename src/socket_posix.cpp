@@ -172,10 +172,9 @@ namespace osprim
       /// packet info (IPv6 is the largest), the traffic class and a
       /// timestamp. Send: packet info and the traffic class.
       template<size_t N>
-      union control_room
+      struct control_room
       {
-        cmsghdr align;
-        unsigned char bytes[N];
+        alignas(cmsghdr) unsigned char bytes[N];
       };
       using receive_control = control_room<128>;
       using send_control    = control_room<96>;
@@ -692,8 +691,12 @@ namespace osprim
             // Socket level: one option covers both IP versions
             {datagram_extra::DATAGRAM_EXTRA_TIMESTAMP, timestamp, {0, 0}},
         };
-        const bool v4   = ipv4_level(s.family);
-        const bool v6   = s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY;
+        // A dual-stack socket bound to an IPv4 address only carries IPv4
+        // traffic: IPv4-level options only (Windows refuses the others)
+        const bool v4_bound = dual_bound_to_ipv4(s);
+        const bool v4       = ipv4_level(s.family) || v4_bound;
+        const bool v6 =
+            s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY && !v4_bound;
         int first_error = 0;
         for (const extra_options& e : table)
         {
