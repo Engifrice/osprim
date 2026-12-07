@@ -1138,9 +1138,10 @@ namespace osprim
       /// the wake notification (its address is given to the OS).
       struct rio_completion_queue_state
       {
+        /// @brief First: its alignment then needs no padding.
+        alignas(8) unsigned char notify[32];
         void* cq;
         bool wake;
-        alignas(8) unsigned char notify[32];
       };
 
       /// @brief A request queue's state.
