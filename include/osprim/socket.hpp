@@ -339,7 +339,7 @@ namespace osprim
     enum class socket_multicast_result : uint8_t
     {
       SOCKET_MULTICAST_OK,
-      SOCKET_MULTICAST_WRONG_FAMILY, ///< Not a multicast address, or an IP version the socket's family excludes
+      SOCKET_MULTICAST_WRONG_FAMILY, ///< Not a multicast address, or an IP version the socket's family excludes (Apple: IPv4 groups on dual-stack sockets)
       SOCKET_MULTICAST_NO_INTERFACE, ///< Join: no such interface, or none can reach the group
       SOCKET_MULTICAST_NO_RESOURCES, ///< Join: the OS limit on groups per socket (Linux: 20 IPv4 groups by default)
       SOCKET_MULTICAST_SYSTEM_ERROR, ///< Any other refusal, including joining a group twice or leaving one not joined (see native_code)
@@ -350,8 +350,9 @@ namespace osprim
     /// of its default route). The packets arrive on this socket if it is
     /// bound to the group's port (bind the unspecified address, or several
     /// programs with socket_set_shared_port()). Groups are 224.0.0.0/4 and
-    /// ff00::/8 (IPv4 groups on a dual-stack socket: not verified on
-    /// Windows and Apple, use an IPV4_ONLY socket there).
+    /// ff00::/8. Dual-stack sockets take IPv4 groups on Linux, Android and
+    /// Windows; Apple refuses them (WRONG_FAMILY): use an IPV4_ONLY socket
+    /// there.
     /// Mobile platforms: iOS needs Apple's multicast entitlement; Android
     /// receives Wi-Fi multicast only while the app holds a
     /// WifiManager.MulticastLock (Java).

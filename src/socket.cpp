@@ -159,8 +159,12 @@ namespace osprim
             group.port == 0 && group.reserved == 0 && group.scope_id == 0,
             "osprim::socket_multicast_join/leave: only the group's address is used "
             "(port, reserved and scope_id must be 0)");
+        // Apple refuses IPv4-level options, joins included, on IPv6 sockets
+        const bool apple_dual_v4 =
+            OSPRIM_OS_APPLE && s.family == socket_family::SOCKET_FAMILY_IPV6_DUAL
+            && detail::ip_is_v4_mapped(group.address);
         if (!detail::ip_is_multicast(group.address)
-            || !detail::ip_fits_family(group, s.family))
+            || !detail::ip_fits_family(group, s.family) || apple_dual_v4)
           return {
               socket_multicast_result::SOCKET_MULTICAST_WRONG_FAMILY,
               native_error_kind::NATIVE_ERROR_NONE, 0};

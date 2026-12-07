@@ -1381,11 +1381,15 @@ TEST_CASE("multicast: dual-stack and IPv6 sockets")
 #if OSPRIM_OS_LINUX
   REQUIRE(j.ok());
   CHECK(received);
+#elif OSPRIM_OS_APPLE
+  CHECK(j.result == socket_multicast_result::SOCKET_MULTICAST_WRONG_FAMILY);
+  CHECK(j.native_code == 0); // refused before any system call
 #else
-  note(
-      "IPv4 group on a dual-stack socket: join result %d, native code %d, "
-      "received %d",
-      static_cast<int>(j.result), j.native_code, received ? 1 : 0);
+  if (!j.ok() || !received)
+    note(
+        "IPv4 group on a dual-stack socket: join result %d, native code %d, "
+        "received %d",
+        static_cast<int>(j.result), j.native_code, received ? 1 : 0);
 #endif
 
   // An IPv6 group (CI machines may have no IPv6 route: only noted)
