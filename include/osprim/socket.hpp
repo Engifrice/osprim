@@ -1,7 +1,7 @@
 /*****************************************************************/ /**
  * @file   socket.hpp
  * @brief  Sockets: UDP and TCP over IPv4 and IPv6. Opening, binding,
- * endpoints, options, multicast, batched datagrams.
+ * endpoints, options, multicast, connections, batched datagrams, streams.
  *
  * Which function do I need?
  *
@@ -28,6 +28,14 @@
  * | Send many packets as one buffer (USO, GSO)   | datagram_send::segment_size,            |
  * |                                              | socket_segmentation_support()           |
  * | Receive packets merged into one buffer       | socket_set_receive_merging()            |
+ * | Accept TCP connections                       | socket_listen(), socket_accept()        |
+ * | Connect to a TCP server                      | socket_connect(),                       |
+ * |                                              | socket_connect_check()                  |
+ * | Talk to one UDP peer only                    | socket_connect(), all-zero              |
+ * |                                              | datagram_send::to                       |
+ * | Send or receive on a TCP connection          | socket_send_stream(),                   |
+ * |                                              | socket_receive_stream()                 |
+ * | Close one direction of a TCP connection      | socket_shutdown()                       |
  * | Call a platform API on the socket            | socket_native()                         |
  *
  * Rules:
@@ -380,6 +388,117 @@ namespace osprim
         socket_handle s, uint8_t hops) noexcept;
 
     /*****************************/
+    /* CONNECTIONS               */
+    /*****************************/
+
+    /// @brief Result of socket_listen().
+    enum class socket_listen_result : uint8_t
+    {
+      SOCKET_LISTEN_OK,
+      SOCKET_LISTEN_ADDRESS_IN_USE, ///< Another socket already listens on this address and port
+      SOCKET_LISTEN_SYSTEM_ERROR, ///< Any other refusal (see native_code)
+    };
+
+    /// @brief Starts accepting connections on a bound TCP socket. Up to
+    /// `backlog` connections wait for socket_accept(); the OS caps it
+    /// (Linux: net.core.somaxconn, 4096 by default).
+    /// @pre Open, STREAM, bound (Windows refuses to listen on a socket that
+    /// is not bound)
+    OSPRIM_API status<socket_listen_result> socket_listen(
+        socket_handle s, uint32_t backlog) noexcept;
+
+    /// @brief Result of socket_accept().
+    enum class socket_accept_result : uint8_t
+    {
+      SOCKET_ACCEPT_OK,
+      SOCKET_ACCEPT_WOULD_BLOCK, ///< No connection is waiting
+      SOCKET_ACCEPT_ABORTED, ///< A waiting connection was reset by its peer: call again
+      SOCKET_ACCEPT_TOO_MANY_OPEN, ///< The process or system limit on open handles
+      SOCKET_ACCEPT_NO_RESOURCES,  ///< The OS ran out of memory or buffers
+      SOCKET_ACCEPT_SYSTEM_ERROR,  ///< Any other refusal (see native_code)
+    };
+
+    /// @brief Takes one waiting connection, without blocking. `out` has the
+    /// listener's kind and family and the settings of an opened socket
+    /// (non-blocking, not inherited by child processes, no SIGPIPE), and
+    /// must be closed with socket_close(). `peer` receives the remote
+    /// address.
+    /// @pre `listener` is open, STREAM, listening
+    OSPRIM_API status<socket_accept_result> socket_accept(
+        socket_handle listener, socket_handle& out, ip_endpoint& peer,
+        std::source_location loc = std::source_location::current()) noexcept;
+
+    /// @brief Result of socket_connect() and socket_connect_check().
+    enum class socket_connect_result : uint8_t
+    {
+      SOCKET_CONNECT_OK,
+      SOCKET_CONNECT_IN_PROGRESS, ///< TCP: still connecting (ask again with socket_connect_check())
+      SOCKET_CONNECT_WRONG_FAMILY, ///< The address does not suit the socket's family
+      SOCKET_CONNECT_REFUSED,      ///< Nothing listens on the peer's port
+      SOCKET_CONNECT_UNREACHABLE,  ///< No route to the peer's network or host
+      SOCKET_CONNECT_TIMED_OUT,    ///< The peer never answered
+      SOCKET_CONNECT_ADDRESS_UNAVAILABLE, ///< No free local port, or the local address is gone
+      SOCKET_CONNECT_ACCESS_DENIED, ///< Firewall rules; broadcast address without socket_set_broadcast()
+      SOCKET_CONNECT_SYSTEM_ERROR, ///< Any other refusal (see native_code)
+    };
+
+    /// @brief TCP: starts connecting to `peer`, without blocking: usually
+    /// IN_PROGRESS, then socket_connect_check() tells when it is done (the
+    /// socket becomes writable then). UDP: fixes the socket's peer at once
+    /// (nothing is sent). Only the peer's datagrams arrive; send to it with
+    /// an all-zero datagram_send::to. If the peer's port is closed, the OS
+    /// reports it once, as REFUSED on the next send or receive (Windows
+    /// too: connecting turns SIO_UDP_CONNRESET back on for this socket).
+    /// @pre Open; TCP: not connected yet; `peer.reserved` is 0
+    OSPRIM_API status<socket_connect_result> socket_connect(
+        socket_handle s, const ip_endpoint& peer) noexcept;
+
+    /// @brief Where a TCP connect started by socket_connect() stands, asked
+    /// without waiting: OK once connected, IN_PROGRESS while still
+    /// connecting, or why it failed (the reason is reported once).
+    /// @pre Open, STREAM, socket_connect() returned IN_PROGRESS
+    OSPRIM_API status<socket_connect_result> socket_connect_check(
+        socket_handle s) noexcept;
+
+    /// @brief Directions of a connection (a set of bits).
+    enum class socket_direction : uint8_t
+    {
+      SOCKET_DIRECTION_SEND    = 1u << 0,
+      SOCKET_DIRECTION_RECEIVE = 1u << 1,
+      SOCKET_DIRECTION_BOTH    = SOCKET_DIRECTION_SEND | SOCKET_DIRECTION_RECEIVE,
+    };
+
+    constexpr socket_direction operator|(
+        socket_direction a, socket_direction b) noexcept
+    {
+      return static_cast<socket_direction>(
+          static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+    }
+
+    constexpr socket_direction operator&(
+        socket_direction a, socket_direction b) noexcept
+    {
+      return static_cast<socket_direction>(
+          static_cast<uint8_t>(a) & static_cast<uint8_t>(b));
+    }
+
+    /// @brief Result of socket_shutdown().
+    enum class socket_shutdown_result : uint8_t
+    {
+      SOCKET_SHUTDOWN_OK,
+      SOCKET_SHUTDOWN_NOT_CONNECTED, ///< The socket is not connected
+      SOCKET_SHUTDOWN_SYSTEM_ERROR,  ///< Any other refusal (see native_code)
+    };
+
+    /// @brief Closes one or both directions of a TCP connection, without
+    /// closing the socket. SEND: the peer receives the end of the stream
+    /// after the data already sent. RECEIVE: later receives report the end
+    /// of the stream.
+    /// @pre Open, STREAM; `d` is not empty
+    OSPRIM_API status<socket_shutdown_result> socket_shutdown(
+        socket_handle s, socket_direction d) noexcept;
+
+    /*****************************/
     /* DATAGRAMS                 */
     /*****************************/
 
@@ -401,10 +520,23 @@ namespace osprim
       uint32_t size;
     };
 
+    /// @brief A piece of memory to receive into.
+    struct socket_mutable_buffer
+    {
+      void* data;
+      uint32_t size;
+    };
+
     /// @brief One datagram to send: the pieces in `buffers` leave as a
     /// single packet, in order, without being copied together first.
     struct datagram_send
     {
+      /// @brief The destination. All zero (ip_endpoint{}): the socket's
+      /// connected peer (see socket_connect()), accepted on every family;
+      /// a socket that is not connected refuses it. On a dual-stack socket
+      /// whose peer is IPv4, `local` and `ecn` with an all-zero `to` need
+      /// `local` set to an IPv4 address (the IP version of the control data
+      /// is taken from `to`, else from `local`, else from the family).
       ip_endpoint to;
       /// @brief `buffer_count` pieces (0: an empty datagram)
       const socket_buffer* buffers;
@@ -573,6 +705,7 @@ namespace osprim
       DATAGRAM_SEND_ACCESS_DENIED, ///< Broadcast without socket_set_broadcast(); firewall rules
       DATAGRAM_SEND_NO_RESOURCES, ///< The OS ran out of buffers (Linux: the device queue is full)
       DATAGRAM_SEND_SEGMENTATION_UNAVAILABLE, ///< `segment_size` set and this OS, route or card cannot cut it (nothing of the record sent)
+      DATAGRAM_SEND_REFUSED, ///< Connected socket: the peer's port was reported closed (once; the socket keeps working)
       DATAGRAM_SEND_SYSTEM_ERROR, ///< Any other refusal (see native_code)
     };
 
@@ -595,7 +728,8 @@ namespace osprim
     enum class datagram_receive_result : uint8_t
     {
       DATAGRAM_RECEIVE_OK,
-      DATAGRAM_RECEIVE_SYSTEM_ERROR, ///< Any refusal (see native_code)
+      DATAGRAM_RECEIVE_REFUSED, ///< Connected socket: the peer's port was reported closed (once; the socket keeps working)
+      DATAGRAM_RECEIVE_SYSTEM_ERROR, ///< Any other refusal (see native_code)
     };
 
     /// @brief Receives up to `count` datagrams that are already waiting,
@@ -608,6 +742,48 @@ namespace osprim
     /// @pre Open, DATAGRAM
     OSPRIM_API status<datagram_receive_result> socket_receive_datagrams(
         socket_handle s, datagram_receive* records, size_t count,
+        size_t& received) noexcept;
+
+    /*****************************/
+    /* STREAMS                   */
+    /*****************************/
+
+    /// @brief Result of socket_send_stream().
+    enum class stream_send_result : uint8_t
+    {
+      STREAM_SEND_OK,
+      STREAM_SEND_WOULD_BLOCK, ///< The send buffer is full: retry when writable
+      STREAM_SEND_CONNECTION_RESET, ///< The connection was reset or aborted (by the peer, or the OS gave up)
+      STREAM_SEND_SYSTEM_ERROR, ///< Any other refusal, including a send after socket_shutdown() (see native_code)
+    };
+
+    /// @brief Sends the `count` pieces in order, without blocking. `sent`
+    /// receives how many bytes were taken: fewer than asked is normal (the
+    /// send buffer filled up), and the caller sends the rest later.
+    /// WOULD_BLOCK means none were taken.
+    /// @pre Open, STREAM, connected; `count` <= SOCKET_GATHER_MAX
+    OSPRIM_API status<stream_send_result> socket_send_stream(
+        socket_handle s, const socket_buffer* buffers, uint32_t count,
+        size_t& sent) noexcept;
+
+    /// @brief Result of socket_receive_stream().
+    enum class stream_receive_result : uint8_t
+    {
+      STREAM_RECEIVE_OK,
+      STREAM_RECEIVE_WOULD_BLOCK, ///< Nothing is waiting: retry when readable
+      STREAM_RECEIVE_CONNECTION_RESET, ///< The connection was reset or aborted (by the peer, or the OS gave up)
+      STREAM_RECEIVE_TIMED_OUT, ///< The peer stopped answering (retransmissions or keepalives timed out)
+      STREAM_RECEIVE_SYSTEM_ERROR, ///< Any other refusal (see native_code)
+    };
+
+    /// @brief Receives into the `count` pieces in order (a ring buffer
+    /// that wraps gives two), without blocking. `received` receives how
+    /// many bytes arrived; OK with 0 means the peer closed its sending
+    /// side (end of the stream).
+    /// @pre Open, STREAM, connected; 1 <= `count` <= SOCKET_GATHER_MAX;
+    /// the pieces have room for at least one byte
+    OSPRIM_API status<stream_receive_result> socket_receive_stream(
+        socket_handle s, const socket_mutable_buffer* buffers, uint32_t count,
         size_t& received) noexcept;
   } // namespace v0_1
 } // namespace osprim

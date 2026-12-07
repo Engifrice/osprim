@@ -24,6 +24,12 @@
  *   Sends set the source with IP_PKTINFO / IPV6_PKTINFO and the ECN bits
  *   with IP_TOS / IPV6_TCLASS control messages. Apple refuses IPv4-level
  *   options on IPv6 sockets: a dual-stack socket only uses the IPv6 ones.
+ * - connections: accept4 with SOCK_NONBLOCK | SOCK_CLOEXEC (Linux,
+ *   Android); Apple sets FD_CLOEXEC, O_NONBLOCK and SO_NOSIGPIPE after
+ *   accept. socket_connect_check polls for "writable" with a zero timeout,
+ *   then reads SO_ERROR. Stream sends pass MSG_NOSIGNAL (Linux, Android).
+ * - UDP connect: a connected socket reports the peer's ICMP "port
+ *   unreachable" as ECONNREFUSED on its next send or receive.
  * - segmentation (Linux, Android): UDP_SEGMENT control message per send;
  *   UDP_GRO turns merged receive on, and the UDP_GRO control message
  *   gives the segment size. EIO from a segmented send means this route or
@@ -48,6 +54,7 @@
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <netinet/udp.h>
+#include <poll.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -229,7 +236,7 @@ namespace osprim
           return 0;
         ::memset(room->bytes, 0, sizeof(room->bytes));
         // IPv4 destinations use IPv4-level messages where the socket takes them
-        const bool v4 = detail::ip_is_v4_mapped(r.to.address) && ipv4_level(f);
+        const bool v4 = detail::datagram_is_v4(r, f) && ipv4_level(f);
         size_t used   = 0;
         if (local && v4)
         {
@@ -387,9 +394,13 @@ namespace osprim
       {
         static char empty = 0;
         m                 = msghdr{};
-        m.msg_name        = &address->base;
-        m.msg_namelen     = detail::endpoint_to_native(r.to, f, address);
-        pieces[0]         = iovec{&empty, 0};
+        if (!detail::endpoint_is_connected_peer(
+                r.to)) // else no address: the connected peer
+        {
+          m.msg_name    = &address->base;
+          m.msg_namelen = detail::endpoint_to_native(r.to, f, address);
+        }
+        pieces[0] = iovec{&empty, 0};
         for (uint32_t i = 0; i < r.buffer_count; ++i)
         {
           pieces[i].iov_base = const_cast<void*>(r.buffers[i].data);
@@ -469,14 +480,50 @@ namespace osprim
         case ENOBUFS:
         case ENOMEM:
           return fail(R::DATAGRAM_SEND_NO_RESOURCES, e);
+        case ECONNREFUSED: // connected socket: the peer's port is closed
+          return fail(R::DATAGRAM_SEND_REFUSED, e);
         default:
           return fail(R::DATAGRAM_SEND_SYSTEM_ERROR, e);
         }
       }
 
-      /// @brief Applies the settings every new socket gets.
+      status<socket_connect_result> connect_error(int e) noexcept
+      {
+        using R = socket_connect_result;
+        switch (e)
+        {
+        case EINPROGRESS:
+        case EALREADY: // connect called again while connecting
+        case EINTR:    // the connect goes on in the background
+          return fail(R::SOCKET_CONNECT_IN_PROGRESS, e);
+        case EISCONN: // connect called again once connected
+          return {};
+        case ECONNREFUSED:
+          return fail(R::SOCKET_CONNECT_REFUSED, e);
+        case ENETUNREACH:
+        case EHOSTUNREACH:
+        case ENETDOWN:
+        case EHOSTDOWN:
+          return fail(R::SOCKET_CONNECT_UNREACHABLE, e);
+        case ETIMEDOUT:
+          return fail(R::SOCKET_CONNECT_TIMED_OUT, e);
+        case EADDRNOTAVAIL:
+        case EADDRINUSE:
+          return fail(R::SOCKET_CONNECT_ADDRESS_UNAVAILABLE, e);
+        case EACCES:
+        case EPERM:
+          return fail(R::SOCKET_CONNECT_ACCESS_DENIED, e);
+        case EAFNOSUPPORT:
+          return fail(R::SOCKET_CONNECT_WRONG_FAMILY, e);
+        default:
+          return fail(R::SOCKET_CONNECT_SYSTEM_ERROR, e);
+        }
+      }
+
+      /// @brief Apple: the descriptor settings Linux gets from socket() and
+      /// accept4() flags (close-on-exec, non-blocking), and no SIGPIPE.
       /// @return 0 on success, else the errno
-      int setup(int fd, const socket_desc& desc) noexcept
+      int setup_descriptor(int fd) noexcept
       {
 #if OSPRIM_OS_APPLE
         const int flags = ::fcntl(fd, F_GETFL);
@@ -485,7 +532,18 @@ namespace osprim
           return errno;
         if (!set_int(fd, SOL_SOCKET, SO_NOSIGPIPE, 1))
           return errno;
+#else
+        (void)fd;
 #endif
+        return 0;
+      }
+
+      /// @brief Applies the settings every new socket gets.
+      /// @return 0 on success, else the errno
+      int setup(int fd, const socket_desc& desc) noexcept
+      {
+        if (const int e = setup_descriptor(fd); e != 0)
+          return e;
         if (desc.family != socket_family::SOCKET_FAMILY_IPV4_ONLY
             && !set_int(
                 fd, IPPROTO_IPV6, IPV6_V6ONLY,
@@ -589,6 +647,202 @@ namespace osprim
         if (!remote && out->port == 0)
           return fail(R::SOCKET_ENDPOINT_NONE);
         return {};
+      }
+
+      /*****************************/
+      /* CONNECTIONS               */
+      /*****************************/
+
+      status<socket_listen_result> platform_socket_listen(
+          socket_handle s, uint32_t backlog) noexcept
+      {
+        const int n = backlog > INT32_MAX ? INT32_MAX : static_cast<int>(backlog);
+        if (::listen(s.native, n) == 0)
+          return {};
+        const int e = errno;
+        if (e == EADDRINUSE)
+          return fail(socket_listen_result::SOCKET_LISTEN_ADDRESS_IN_USE, e);
+        return fail(socket_listen_result::SOCKET_LISTEN_SYSTEM_ERROR, e);
+      }
+
+      status<socket_accept_result> platform_socket_accept(
+          socket_handle listener, native_socket_t* out, ip_endpoint* peer) noexcept
+      {
+        using R = socket_accept_result;
+        native_address a;
+        int fd = -1;
+        for (;;)
+        {
+          socklen_t size = sizeof(a);
+#if OSPRIM_OS_APPLE
+          fd = ::accept(listener.native, &a.base, &size);
+#else
+          fd = ::accept4(
+              listener.native, &a.base, &size, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#endif
+          if (fd >= 0 || errno != EINTR)
+            break;
+        }
+        if (fd < 0)
+        {
+          const int e = errno;
+          switch (e)
+          {
+          case EAGAIN:
+#if EWOULDBLOCK != EAGAIN
+          case EWOULDBLOCK:
+#endif
+            return fail(R::SOCKET_ACCEPT_WOULD_BLOCK, e);
+          case ECONNABORTED:
+          case EPROTO: // Linux: a protocol error on the waiting connection
+            return fail(R::SOCKET_ACCEPT_ABORTED, e);
+          case EMFILE:
+          case ENFILE:
+            return fail(R::SOCKET_ACCEPT_TOO_MANY_OPEN, e);
+          case ENOBUFS:
+          case ENOMEM:
+            return fail(R::SOCKET_ACCEPT_NO_RESOURCES, e);
+          default:
+            return fail(R::SOCKET_ACCEPT_SYSTEM_ERROR, e);
+          }
+        }
+        if (const int e = setup_descriptor(fd); e != 0)
+        {
+          ::close(fd);
+          return fail(R::SOCKET_ACCEPT_SYSTEM_ERROR, e);
+        }
+        if (!endpoint_from_native(a, peer))
+          *peer = ip_endpoint{};
+        *out = fd;
+        return {};
+      }
+
+      status<socket_connect_result> platform_socket_connect(
+          socket_handle s, const ip_endpoint& peer) noexcept
+      {
+        native_address a;
+        const socklen_t size = endpoint_to_native(peer, s.family, &a);
+        if (::connect(s.native, &a.base, size) == 0)
+          return {};
+        return connect_error(errno);
+      }
+
+      status<socket_connect_result> platform_socket_connect_check(
+          socket_handle s) noexcept
+      {
+        pollfd p{s.native, POLLOUT, 0};
+        int n = 0;
+        do
+          n = ::poll(&p, 1, 0);
+        while (n < 0 && errno == EINTR);
+        if (n < 0)
+          return fail(socket_connect_result::SOCKET_CONNECT_SYSTEM_ERROR, errno);
+        if (n == 0)
+          return fail(socket_connect_result::SOCKET_CONNECT_IN_PROGRESS);
+        int error = 0;
+        if (!get_int(s.native, SOL_SOCKET, SO_ERROR, &error))
+          return fail(socket_connect_result::SOCKET_CONNECT_SYSTEM_ERROR, errno);
+        if (error != 0)
+          return connect_error(error);
+        return {};
+      }
+
+      status<socket_shutdown_result> platform_socket_shutdown(
+          socket_handle s, socket_direction d) noexcept
+      {
+        const int how = d == socket_direction::SOCKET_DIRECTION_BOTH   ? SHUT_RDWR
+                        : d == socket_direction::SOCKET_DIRECTION_SEND ? SHUT_WR
+                                                                       : SHUT_RD;
+        if (::shutdown(s.native, how) == 0)
+          return {};
+        const int e = errno;
+        if (e == ENOTCONN)
+          return fail(socket_shutdown_result::SOCKET_SHUTDOWN_NOT_CONNECTED, e);
+        return fail(socket_shutdown_result::SOCKET_SHUTDOWN_SYSTEM_ERROR, e);
+      }
+
+      /*****************************/
+      /* STREAMS                   */
+      /*****************************/
+
+      status<stream_send_result> platform_socket_send_stream(
+          socket_handle s, const socket_buffer* buffers, uint32_t count,
+          size_t* sent) noexcept
+      {
+        using R = stream_send_result;
+        iovec pieces[SOCKET_GATHER_MAX];
+        for (uint32_t i = 0; i < count; ++i)
+          pieces[i] = iovec{const_cast<void*>(buffers[i].data), buffers[i].size};
+        msghdr m{};
+        m.msg_iov    = pieces;
+        m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(count);
+#if OSPRIM_OS_APPLE
+        constexpr int flags = 0; // SO_NOSIGPIPE is set on the socket
+#else
+        constexpr int flags = MSG_NOSIGNAL;
+#endif
+        ssize_t n = 0;
+        do
+          n = ::sendmsg(s.native, &m, flags);
+        while (n < 0 && errno == EINTR);
+        if (n >= 0)
+        {
+          *sent = static_cast<size_t>(n);
+          return {};
+        }
+        const int e = errno;
+        switch (e)
+        {
+        case EAGAIN:
+#if EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK:
+#endif
+          return fail(R::STREAM_SEND_WOULD_BLOCK, e);
+        case ECONNRESET:
+        case EPIPE:
+        case ETIMEDOUT:
+          return fail(R::STREAM_SEND_CONNECTION_RESET, e);
+        default:
+          return fail(R::STREAM_SEND_SYSTEM_ERROR, e);
+        }
+      }
+
+      status<stream_receive_result> platform_socket_receive_stream(
+          socket_handle s, const socket_mutable_buffer* buffers, uint32_t count,
+          size_t* received) noexcept
+      {
+        using R = stream_receive_result;
+        iovec pieces[SOCKET_GATHER_MAX];
+        for (uint32_t i = 0; i < count; ++i)
+          pieces[i] = iovec{buffers[i].data, buffers[i].size};
+        msghdr m{};
+        m.msg_iov    = pieces;
+        m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(count);
+        ssize_t n    = 0;
+        do
+          n = ::recvmsg(s.native, &m, 0);
+        while (n < 0 && errno == EINTR);
+        if (n >= 0)
+        {
+          *received = static_cast<size_t>(n);
+          return {};
+        }
+        const int e = errno;
+        switch (e)
+        {
+        case EAGAIN:
+#if EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK:
+#endif
+          return fail(R::STREAM_RECEIVE_WOULD_BLOCK, e);
+        case ECONNRESET:
+        case EPIPE:
+          return fail(R::STREAM_RECEIVE_CONNECTION_RESET, e);
+        case ETIMEDOUT:
+          return fail(R::STREAM_RECEIVE_TIMED_OUT, e);
+        default:
+          return fail(R::STREAM_RECEIVE_SYSTEM_ERROR, e);
+        }
       }
 
       status<socket_option_result> platform_socket_set_buffer_sizes(
@@ -1054,6 +1308,9 @@ namespace osprim
           if (got < n)
           {
             *received = done;
+            if (done == 0
+                && e == ECONNREFUSED) // connected socket: the peer's port is closed
+              return fail(datagram_receive_result::DATAGRAM_RECEIVE_REFUSED, e);
             if (done == 0 && e != 0 && e != EAGAIN && e != EWOULDBLOCK)
               return fail(datagram_receive_result::DATAGRAM_RECEIVE_SYSTEM_ERROR, e);
             return {};

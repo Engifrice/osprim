@@ -199,6 +199,65 @@ namespace osprim
     }
 
     /*****************************/
+    /* CONNECTIONS               */
+    /*****************************/
+
+    status<socket_listen_result> socket_listen(
+        socket_handle s, uint32_t backlog) noexcept
+    {
+      OSPRIM_ASSERT(is_stream(s), "osprim::socket_listen: STREAM sockets only");
+      return detail::platform_socket_listen(s, backlog);
+    }
+
+    status<socket_accept_result> socket_accept(
+        socket_handle listener, socket_handle& out, ip_endpoint& peer,
+        std::source_location loc) noexcept
+    {
+      OSPRIM_ASSERT(
+          is_stream(listener), "osprim::socket_accept: STREAM sockets only");
+      native_socket_t native{};
+      const status<socket_accept_result> s =
+          detail::platform_socket_accept(listener, &native, &peer);
+      if (!s.ok())
+        return s;
+      out = socket_handle{native, listener.kind, listener.family};
+      detail::track_open(detail::SOCKET_TRACK_TYPE, detail::socket_key(native), loc);
+      return s;
+    }
+
+    status<socket_connect_result> socket_connect(
+        socket_handle s, const ip_endpoint& peer) noexcept
+    {
+      OSPRIM_ASSERT(
+          peer.reserved == 0, "osprim::socket_connect: reserved must be 0");
+      if (!detail::ip_fits_family(peer, s.family))
+        return {
+            socket_connect_result::SOCKET_CONNECT_WRONG_FAMILY,
+            native_error_kind::NATIVE_ERROR_NONE, 0};
+      return detail::platform_socket_connect(s, peer);
+    }
+
+    status<socket_connect_result> socket_connect_check(socket_handle s) noexcept
+    {
+      OSPRIM_ASSERT(
+          is_stream(s), "osprim::socket_connect_check: STREAM sockets only");
+      return detail::platform_socket_connect_check(s);
+    }
+
+    status<socket_shutdown_result> socket_shutdown(
+        socket_handle s, socket_direction d) noexcept
+    {
+      OSPRIM_ASSERT(is_stream(s), "osprim::socket_shutdown: STREAM sockets only");
+      OSPRIM_ASSERT(
+          static_cast<uint8_t>(d) != 0
+              && (static_cast<uint8_t>(d)
+                  & ~static_cast<uint8_t>(socket_direction::SOCKET_DIRECTION_BOTH))
+                     == 0,
+          "osprim::socket_shutdown: empty or unknown direction");
+      return detail::platform_socket_shutdown(s, d);
+    }
+
+    /*****************************/
     /* DATAGRAMS                 */
     /*****************************/
 
@@ -284,6 +343,50 @@ namespace osprim
       if (count == 0)
         return {};
       return detail::platform_socket_receive_datagrams(s, records, count, &received);
+    }
+
+    /*****************************/
+    /* STREAMS                   */
+    /*****************************/
+
+    status<stream_send_result> socket_send_stream(
+        socket_handle s, const socket_buffer* buffers, uint32_t count,
+        size_t& sent) noexcept
+    {
+      OSPRIM_ASSERT(is_stream(s), "osprim::socket_send_stream: STREAM sockets only");
+      OSPRIM_ASSERT(
+          count <= SOCKET_GATHER_MAX,
+          "osprim::socket_send_stream: more than SOCKET_GATHER_MAX buffers");
+      OSPRIM_ASSERT(
+          buffers != nullptr || count == 0,
+          "osprim::socket_send_stream: null buffers");
+      sent = 0;
+      if (count == 0)
+        return {};
+      return detail::platform_socket_send_stream(s, buffers, count, &sent);
+    }
+
+    status<stream_receive_result> socket_receive_stream(
+        socket_handle s, const socket_mutable_buffer* buffers, uint32_t count,
+        size_t& received) noexcept
+    {
+      OSPRIM_ASSERT(
+          is_stream(s), "osprim::socket_receive_stream: STREAM sockets only");
+      OSPRIM_ASSERT(
+          count >= 1 && count <= SOCKET_GATHER_MAX,
+          "osprim::socket_receive_stream: between 1 and SOCKET_GATHER_MAX buffers");
+      OSPRIM_ASSERT(
+          buffers != nullptr, "osprim::socket_receive_stream: null buffers");
+      uint64_t room = 0;
+      for (uint32_t i = 0; i < count; ++i)
+        room += buffers[i].size;
+      OSPRIM_ASSERT(
+          room != 0,
+          "osprim::socket_receive_stream: no room (0 bytes would read as the end "
+          "of the stream)");
+      (void)room; // only read by OSPRIM_ASSERT, which may be compiled out
+      received = 0;
+      return detail::platform_socket_receive_stream(s, buffers, count, &received);
     }
   } // namespace v0_1
 } // namespace osprim

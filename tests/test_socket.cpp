@@ -522,16 +522,17 @@ TEST_CASE("socket: tracking")
 
 namespace
 {
-  /// @brief A UDP socket bound to `address` (port 0), and its endpoint.
-  struct bound_udp
+  /// @brief A bound socket and its endpoint.
+  struct bound_socket
   {
     socket_handle h{};
     ip_endpoint ep{};
   };
 
-  bound_udp udp_bind(socket_family family, const ip_endpoint& address)
+  /// @brief A UDP socket bound to `address` (port 0).
+  bound_socket udp_bind(socket_family family, const ip_endpoint& address)
   {
-    bound_udp u;
+    bound_socket u;
     REQUIRE(open_socket(DATAGRAM, family, u.h).ok());
     REQUIRE(socket_bind(u.h, address).ok());
     REQUIRE(socket_local_endpoint(u.h, u.ep).ok());
@@ -567,8 +568,8 @@ namespace
 TEST_CASE("datagrams: gather, order and sender")
 {
   session s;
-  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
-  const bound_udp tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket tx = udp_bind(V4, ipv4(127, 0, 0, 1));
 
   const char header[]        = "hdr:";
   const char* payloads[3]    = {"zero", "one", "two"};
@@ -606,10 +607,10 @@ TEST_CASE("datagrams: gather, order and sender")
 TEST_CASE("datagrams: nothing waiting, and empty batches")
 {
   session s;
-  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
-  char buffer[16]    = {};
-  datagram_receive r = {buffer, sizeof(buffer), 0, {}, false};
-  size_t n           = 99;
+  const bound_socket rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  char buffer[16]       = {};
+  datagram_receive r    = {buffer, sizeof(buffer), 0, {}, false};
+  size_t n              = 99;
   REQUIRE(socket_receive_datagrams(rx.h, &r, 1, n).ok());
   CHECK(n == 0);
   n = 99;
@@ -624,8 +625,8 @@ TEST_CASE("datagrams: nothing waiting, and empty batches")
 TEST_CASE("datagrams: truncation and empty datagrams")
 {
   session s;
-  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
-  const bound_udp tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket tx = udp_bind(V4, ipv4(127, 0, 0, 1));
 
   char big[100];
   for (size_t i = 0; i < sizeof(big); ++i)
@@ -660,8 +661,8 @@ TEST_CASE("datagrams: truncation and empty datagrams")
 TEST_CASE("datagrams: a record of the wrong family stops the batch")
 {
   session s;
-  const bound_udp rx             = udp_bind(V4, ipv4(127, 0, 0, 1));
-  const bound_udp tx             = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket rx          = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket tx          = udp_bind(V4, ipv4(127, 0, 0, 1));
   const char byte                = 'x';
   const socket_buffer piece      = {&byte, 1};
   const datagram_send records[3] = {
@@ -689,8 +690,8 @@ TEST_CASE("datagrams: a record of the wrong family stops the batch")
 TEST_CASE("datagrams: too large")
 {
   session s;
-  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
-  const bound_udp tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket tx = udp_bind(V4, ipv4(127, 0, 0, 1));
   std::vector<char> data(70000, 'x'); // above the 65,507-byte IPv4 maximum
   const socket_buffer piece  = {data.data(), static_cast<uint32_t>(data.size())};
   const datagram_send record = one_piece(rx.ep, piece);
@@ -707,8 +708,8 @@ TEST_CASE("datagrams: batches larger than a chunk")
   // More records than one chunk, and more gather pieces than one chunk holds
   constexpr size_t COUNT = 200;
   session s;
-  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
-  const bound_udp tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket tx = udp_bind(V4, ipv4(127, 0, 0, 1));
   socket_buffer_sizes granted{};
   REQUIRE(socket_set_buffer_sizes(rx.h, {0, 4 * 1024 * 1024}, granted).ok());
 
@@ -762,9 +763,9 @@ TEST_CASE("datagrams: dual-stack and IPv6 sockets")
   if (open_socket(DATAGRAM, DUAL, probe).ok())
   {
     socket_close(probe, false);
-    const bound_udp dual = udp_bind(DUAL, ipv4(127, 0, 0, 1));
-    const bound_udp v4   = udp_bind(V4, ipv4(127, 0, 0, 1));
-    datagram_send record = one_piece(dual.ep, piece);
+    const bound_socket dual = udp_bind(DUAL, ipv4(127, 0, 0, 1));
+    const bound_socket v4   = udp_bind(V4, ipv4(127, 0, 0, 1));
+    datagram_send record    = one_piece(dual.ep, piece);
     REQUIRE(socket_send_datagrams(v4.h, &record, 1, sent).ok());
     REQUIRE(receive_until(dual.h, &received, 1) == 1);
     CHECK(received.from == v4.ep);
@@ -778,8 +779,8 @@ TEST_CASE("datagrams: dual-stack and IPv6 sockets")
 
   if (!ipv6_loopback_available())
     return;
-  const bound_udp a    = udp_bind(V6, ipv6_loopback());
-  const bound_udp b    = udp_bind(DUAL, ipv6_loopback());
+  const bound_socket a = udp_bind(V6, ipv6_loopback());
+  const bound_socket b = udp_bind(DUAL, ipv6_loopback());
   datagram_send record = one_piece(b.ep, piece);
   REQUIRE(socket_send_datagrams(a.h, &record, 1, sent).ok());
   REQUIRE(receive_until(b.h, &received, 1) == 1);
@@ -818,7 +819,7 @@ namespace
   /// @brief Sends one byte from `tx` to `rx` with `ecn` and `local`, and
   /// receives it with its extras.
   datagram_receive round_trip(
-      const bound_udp& tx, const bound_udp& rx, uint8_t ecn,
+      const bound_socket& tx, const bound_socket& rx, uint8_t ecn,
       const ip_endpoint& local, char* buffer)
   {
     const char byte           = 'e';
@@ -864,8 +865,8 @@ TEST_CASE("datagram extras: flags")
 TEST_CASE("datagram extras: IPv4 arrival address, ECN and timestamps")
 {
   session s;
-  const bound_udp rx           = udp_bind(V4, ipv4(127, 0, 0, 1));
-  const bound_udp tx           = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket rx        = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket tx        = udp_bind(V4, ipv4(127, 0, 0, 1));
   const datagram_extra granted = enable_extras(rx.h);
 #if OSPRIM_OS_WINDOWS
   // SIO_TIMESTAMPING needs build 20348 (Windows 11, Server 2022)
@@ -930,8 +931,8 @@ TEST_CASE("datagram extras: IPv4 arrival address, ECN and timestamps")
 TEST_CASE("datagram extras: choosing the source address")
 {
   session s;
-  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
-  const bound_udp tx = udp_bind(V4, ipv4(0, 0, 0, 0)); // any address
+  const bound_socket rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket tx = udp_bind(V4, ipv4(0, 0, 0, 0)); // any address
 #if OSPRIM_OS_LINUX || OSPRIM_OS_ANDROID
   // The whole 127.0.0.0/8 network is a local source on Linux
   const ip_endpoint source = ipv4(127, 0, 0, 2);
@@ -954,8 +955,8 @@ TEST_CASE("datagram extras: a local address of the other IP version stops the ba
   if (!open_socket(DATAGRAM, DUAL, probe).ok())
     return;
   socket_close(probe, false);
-  const bound_udp rx        = udp_bind(DUAL, ipv4(127, 0, 0, 1));
-  const bound_udp tx        = udp_bind(DUAL, ipv6_any());
+  const bound_socket rx     = udp_bind(DUAL, ipv4(127, 0, 0, 1));
+  const bound_socket tx     = udp_bind(DUAL, ipv6_any());
   const char byte           = 'x';
   const socket_buffer piece = {&byte, 1};
   datagram_send record      = one_piece(rx.ep, piece);
@@ -978,8 +979,8 @@ TEST_CASE("datagram extras: dual-stack and IPv6 sockets")
   {
     socket_close(probe, false);
     // IPv4 traffic on a dual-stack socket
-    const bound_udp rx           = udp_bind(DUAL, ipv4(127, 0, 0, 1));
-    const bound_udp tx           = udp_bind(DUAL, ipv4(127, 0, 0, 1));
+    const bound_socket rx        = udp_bind(DUAL, ipv4(127, 0, 0, 1));
+    const bound_socket tx        = udp_bind(DUAL, ipv4(127, 0, 0, 1));
     const datagram_extra granted = enable_extras(rx.h);
     CHECK(datagram_extra_has(granted, EXTRA_LOCAL | EXTRA_ECN));
 #if OSPRIM_OS_APPLE
@@ -1012,8 +1013,8 @@ TEST_CASE("datagram extras: dual-stack and IPv6 sockets")
 
   if (!ipv6_loopback_available())
     return;
-  const bound_udp rx           = udp_bind(V6, ipv6_loopback());
-  const bound_udp tx           = udp_bind(V6, ipv6_loopback());
+  const bound_socket rx        = udp_bind(V6, ipv6_loopback());
+  const bound_socket tx        = udp_bind(V6, ipv6_loopback());
   const datagram_extra granted = enable_extras(rx.h);
   CHECK(datagram_extra_has(granted, EXTRA_LOCAL | EXTRA_ECN));
   const datagram_receive r = round_trip(tx, rx, 1, ipv6_loopback(), buffer);
@@ -1040,7 +1041,7 @@ namespace
   /// @brief Sends `size` bytes (byte i holds i % 251) as one record cut
   /// into `segment` byte packets.
   status<datagram_send_result> send_segmented(
-      const bound_udp& tx, const bound_udp& rx, std::vector<char>& payload,
+      const bound_socket& tx, const bound_socket& rx, std::vector<char>& payload,
       uint32_t size, uint16_t segment)
   {
     payload.resize(size);
@@ -1098,7 +1099,7 @@ namespace
 TEST_CASE("datagram segmentation: support query")
 {
   session s;
-  const bound_udp u = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket u = udp_bind(V4, ipv4(127, 0, 0, 1));
   socket_segmentation support{true, true};
   REQUIRE(socket_segmentation_support(u.h, support).ok());
 #if OSPRIM_OS_APPLE
@@ -1118,8 +1119,8 @@ TEST_CASE("datagram segmentation: support query")
 TEST_CASE("datagram segmentation: one record becomes several packets")
 {
   session s;
-  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
-  const bound_udp tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket tx = udp_bind(V4, ipv4(127, 0, 0, 1));
   socket_segmentation support{};
   REQUIRE(socket_segmentation_support(tx.h, support).ok());
 
@@ -1164,9 +1165,9 @@ TEST_CASE("datagram segmentation: one record becomes several packets")
 TEST_CASE("datagram segmentation: merged receive")
 {
   session s;
-  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
-  const bound_udp tx = udp_bind(V4, ipv4(127, 0, 0, 1));
-  const auto m       = socket_set_receive_merging(rx.h, true);
+  const bound_socket rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const auto m          = socket_set_receive_merging(rx.h, true);
 #if OSPRIM_OS_APPLE
   CHECK(m.result == socket_option_result::SOCKET_OPTION_UNSUPPORTED);
 #else
@@ -1237,9 +1238,9 @@ namespace
       socket_family family, const ip_endpoint& any, const ip_endpoint& group,
       bool* received)
   {
-    *received         = false;
-    const bound_udp u = udp_bind(family, any);
-    const auto j      = socket_multicast_join(u.h, group, 0);
+    *received            = false;
+    const bound_socket u = udp_bind(family, any);
+    const auto j         = socket_multicast_join(u.h, group, 0);
     if (j.ok())
     {
       CHECK(socket_set_multicast_hops(u.h, 1).ok());
@@ -1271,7 +1272,7 @@ namespace
 TEST_CASE("multicast: addresses that are not groups, or of the wrong family")
 {
   session s;
-  const bound_udp u = udp_bind(V4, ipv4(0, 0, 0, 0));
+  const bound_socket u = udp_bind(V4, ipv4(0, 0, 0, 0));
   CHECK(
       socket_multicast_join(u.h, ipv4(127, 0, 0, 1), 0).result
       == socket_multicast_result::SOCKET_MULTICAST_WRONG_FAMILY);
@@ -1342,7 +1343,7 @@ TEST_CASE("multicast: join, receive, leave")
 #endif
 
   // Joining twice and leaving a group not joined are refused
-  const bound_udp u = udp_bind(V4, ipv4(0, 0, 0, 0));
+  const bound_socket u = udp_bind(V4, ipv4(0, 0, 0, 0));
   if (socket_multicast_join(u.h, group, 0).ok())
   {
     const auto twice = socket_multicast_join(u.h, group, 0);
@@ -1394,4 +1395,317 @@ TEST_CASE("multicast: dual-stack and IPv6 sockets")
         "IPv6 multicast on the default interface: join result %d, native code %d, "
         "received %d",
         static_cast<int>(j6.result), j6.native_code, received ? 1 : 0);
+}
+
+/*****************************/
+/* CONNECTIONS AND STREAMS   */
+/*****************************/
+
+namespace
+{
+  using steady = std::chrono::steady_clock;
+
+  /// @brief A listening TCP socket on `address` (port 0), and its endpoint.
+  bound_socket tcp_listen(socket_family family, const ip_endpoint& address)
+  {
+    bound_socket l;
+    REQUIRE(open_socket(STREAM, family, l.h).ok());
+    REQUIRE(socket_bind(l.h, address).ok());
+    REQUIRE(socket_local_endpoint(l.h, l.ep).ok());
+    REQUIRE(socket_listen(l.h, 16).ok());
+    return l;
+  }
+
+  /// @brief Connects `h` to `to`, asking until done or `seconds` passed
+  /// (Windows retries a refused loopback connect for about two seconds).
+  status<socket_connect_result> connect_until(
+      socket_handle h, const ip_endpoint& to, int seconds = 10)
+  {
+    auto c         = socket_connect(h, to);
+    const auto end = steady::now() + std::chrono::seconds(seconds);
+    while (c.result == socket_connect_result::SOCKET_CONNECT_IN_PROGRESS
+           && steady::now() < end)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      c = socket_connect_check(h);
+    }
+    return c;
+  }
+
+  /// @brief Accepts one connection, asking for up to two seconds.
+  status<socket_accept_result> accept_until(
+      socket_handle listener, socket_handle& out, ip_endpoint& peer)
+  {
+    auto a         = socket_accept(listener, out, peer);
+    const auto end = steady::now() + std::chrono::seconds(2);
+    while ((a.result == socket_accept_result::SOCKET_ACCEPT_WOULD_BLOCK
+            || a.result == socket_accept_result::SOCKET_ACCEPT_ABORTED)
+           && steady::now() < end)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      a = socket_accept(listener, out, peer);
+    }
+    return a;
+  }
+
+  /// @brief A connected pair over `listen_on` / `connect_to`.
+  struct tcp_pair
+  {
+    socket_handle client{};
+    socket_handle server{};
+    ip_endpoint client_ep{};
+    ip_endpoint peer_seen{};
+  };
+
+  tcp_pair tcp_connect(
+      socket_family listen_family, const ip_endpoint& listen_on,
+      socket_family client_family, const ip_endpoint& connect_ip)
+  {
+    tcp_pair p;
+    const bound_socket l = tcp_listen(listen_family, listen_on);
+    REQUIRE(open_socket(STREAM, client_family, p.client).ok());
+    ip_endpoint to = connect_ip;
+    to.port        = l.ep.port;
+    const auto c   = connect_until(p.client, to);
+    if (!c.ok())
+      note(
+          "connect failed: result %d, native code %d", static_cast<int>(c.result),
+          c.native_code);
+    REQUIRE(c.ok());
+    REQUIRE(accept_until(l.h, p.server, p.peer_seen).ok());
+    REQUIRE(socket_local_endpoint(p.client, p.client_ep).ok());
+    socket_close(l.h, false);
+    return p;
+  }
+
+  /// @brief Receives until `want` bytes arrived, the stream ended or two
+  /// seconds passed. @return The bytes received
+  std::string receive_stream_until(socket_handle h, size_t want)
+  {
+    std::string got;
+    const auto end = steady::now() + std::chrono::seconds(2);
+    while (got.size() < want && steady::now() < end)
+    {
+      char a[3];
+      char b[64];
+      const socket_mutable_buffer pieces[2] = {{a, sizeof(a)}, {b, sizeof(b)}};
+      size_t n                              = 0;
+      const auto r                          = socket_receive_stream(h, pieces, 2, n);
+      if (r.result == stream_receive_result::STREAM_RECEIVE_WOULD_BLOCK)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+      REQUIRE(r.ok());
+      if (n == 0)
+        break; // end of the stream
+      got.append(a, n < sizeof(a) ? n : sizeof(a));
+      if (n > sizeof(a))
+        got.append(b, n - sizeof(a));
+    }
+    return got;
+  }
+} // namespace
+
+TEST_CASE("streams: connect, accept, gather and scatter, shutdown")
+{
+  session s;
+  tcp_pair p = tcp_connect(V4, ipv4(127, 0, 0, 1), V4, ipv4(127, 0, 0, 1));
+  CHECK(p.peer_seen == p.client_ep);
+
+  // Nothing waiting yet
+  {
+    char byte                         = 0;
+    const socket_mutable_buffer piece = {&byte, 1};
+    size_t n                          = 99;
+    CHECK(
+        socket_receive_stream(p.server, &piece, 1, n).result
+        == stream_receive_result::STREAM_RECEIVE_WOULD_BLOCK);
+    CHECK(n == 0);
+  }
+
+  // Client to server, gathered from two pieces, scattered into two
+  const socket_buffer pieces[2] = {{"hello", 5}, {" world", 6}};
+  size_t sent                   = 0;
+  REQUIRE(socket_send_stream(p.client, pieces, 2, sent).ok());
+  CHECK(sent == 11);
+  CHECK(receive_stream_until(p.server, 11) == "hello world");
+
+  // The client's sending side ends: the server reads the end of the stream
+  REQUIRE(socket_shutdown(p.client, socket_direction::SOCKET_DIRECTION_SEND).ok());
+  CHECK(receive_stream_until(p.server, 1).empty());
+
+  // The other direction still works
+  const socket_buffer reply = {"bye", 3};
+  REQUIRE(socket_send_stream(p.server, &reply, 1, sent).ok());
+  CHECK(sent == 3);
+  CHECK(receive_stream_until(p.client, 3) == "bye");
+
+  socket_close(p.server, false);
+  socket_close(p.client, false);
+}
+
+TEST_CASE("streams: nothing to accept, refused connect, not connected")
+{
+  session s;
+  const bound_socket l = tcp_listen(V4, ipv4(127, 0, 0, 1));
+  socket_handle out{};
+  ip_endpoint peer{};
+  CHECK(
+      socket_accept(l.h, out, peer).result
+      == socket_accept_result::SOCKET_ACCEPT_WOULD_BLOCK);
+  socket_close(l.h, false);
+
+  // A bound port nobody listens on refuses connections
+  socket_handle holder{};
+  REQUIRE(open_socket(STREAM, V4, holder).ok());
+  REQUIRE(socket_bind(holder, ipv4(127, 0, 0, 1)).ok());
+  ip_endpoint closed{};
+  REQUIRE(socket_local_endpoint(holder, closed).ok());
+  socket_handle c{};
+  REQUIRE(open_socket(STREAM, V4, c).ok());
+  const auto r = connect_until(c, closed);
+  CHECK(r.result == socket_connect_result::SOCKET_CONNECT_REFUSED);
+  socket_close(c, false);
+
+  CHECK(
+      socket_shutdown(holder, socket_direction::SOCKET_DIRECTION_BOTH).result
+      == socket_shutdown_result::SOCKET_SHUTDOWN_NOT_CONNECTED);
+  socket_close(holder, false);
+
+  // An address of the other family
+  REQUIRE(open_socket(STREAM, V4, c).ok());
+  CHECK(
+      socket_connect(c, ipv6_loopback(1)).result
+      == socket_connect_result::SOCKET_CONNECT_WRONG_FAMILY);
+  socket_close(c, false);
+}
+
+TEST_CASE("streams: a reset connection")
+{
+  session s;
+  tcp_pair p = tcp_connect(V4, ipv4(127, 0, 0, 1), V4, ipv4(127, 0, 0, 1));
+  socket_close(p.server, true); // abort: the client gets a reset
+  stream_receive_result last = stream_receive_result::STREAM_RECEIVE_WOULD_BLOCK;
+  const auto end             = steady::now() + std::chrono::seconds(2);
+  while (last == stream_receive_result::STREAM_RECEIVE_WOULD_BLOCK
+         && steady::now() < end)
+  {
+    char byte                         = 0;
+    const socket_mutable_buffer piece = {&byte, 1};
+    size_t n                          = 0;
+    last = socket_receive_stream(p.client, &piece, 1, n).result;
+    if (last == stream_receive_result::STREAM_RECEIVE_WOULD_BLOCK)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(last == stream_receive_result::STREAM_RECEIVE_CONNECTION_RESET);
+  socket_close(p.client, false);
+}
+
+TEST_CASE("streams: IPv4 client on a dual-stack listener")
+{
+  session s;
+  socket_handle probe{};
+  if (!open_socket(STREAM, DUAL, probe).ok())
+    return; // IPv6 unsupported: reported by the open test
+  socket_close(probe, false);
+  tcp_pair p = tcp_connect(DUAL, ipv6_any(), V4, ipv4(127, 0, 0, 1));
+  CHECK(is_ipv4_loopback(p.peer_seen));
+  CHECK(p.peer_seen == p.client_ep);
+  const socket_buffer piece = {"x", 1};
+  size_t sent               = 0;
+  REQUIRE(socket_send_stream(p.client, &piece, 1, sent).ok());
+  CHECK(receive_stream_until(p.server, 1) == "x");
+  socket_close(p.server, false);
+  socket_close(p.client, false);
+}
+
+TEST_CASE("datagrams: connected UDP sockets")
+{
+  session s;
+  const bound_socket rx    = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket tx    = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_socket other = udp_bind(V4, ipv4(127, 0, 0, 1));
+  REQUIRE(socket_connect(tx.h, rx.ep).ok());
+  ip_endpoint remote{};
+  REQUIRE(socket_remote_endpoint(tx.h, remote).ok());
+  CHECK(remote == rx.ep);
+
+  // An all-zero destination sends to the connected peer
+  const char byte           = 'c';
+  const socket_buffer piece = {&byte, 1};
+  const datagram_send to_peer{ip_endpoint{}, &piece, 1};
+  size_t sent = 0;
+  REQUIRE(socket_send_datagrams(tx.h, &to_peer, 1, sent).ok());
+  char buffer[4]     = {};
+  datagram_receive r = {buffer, sizeof(buffer), 0, {}, false};
+  REQUIRE(receive_until(rx.h, &r, 1) == 1);
+  CHECK(r.from == tx.ep);
+  CHECK(buffer[0] == 'c');
+
+  // Only the peer's datagrams arrive on a connected socket
+  const datagram_send stranger = one_piece(tx.ep, piece);
+  REQUIRE(socket_send_datagrams(other.h, &stranger, 1, sent).ok());
+  const datagram_send reply = one_piece(tx.ep, piece);
+  REQUIRE(socket_send_datagrams(rx.h, &reply, 1, sent).ok());
+  REQUIRE(receive_until(tx.h, &r, 1) == 1);
+  CHECK(r.from == rx.ep);
+  size_t n = 99;
+  REQUIRE(socket_receive_datagrams(tx.h, &r, 1, n).ok());
+  CHECK(n == 0);
+
+  // A socket that is not connected refuses an all-zero destination
+  CHECK_FALSE(socket_send_datagrams(other.h, &to_peer, 1, sent).ok());
+  CHECK(sent == 0);
+
+  socket_close(other.h, false);
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+}
+
+TEST_CASE("datagrams: a connected UDP socket hears that its peer's port is closed")
+{
+  session s;
+  ip_endpoint closed{};
+  {
+    const bound_socket gone = udp_bind(V4, ipv4(127, 0, 0, 1));
+    closed                  = gone.ep;
+    socket_close(gone.h, false);
+  }
+  const bound_socket tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  REQUIRE(socket_connect(tx.h, closed).ok());
+  const char byte           = 'p';
+  const socket_buffer piece = {&byte, 1};
+  const datagram_send to_peer{ip_endpoint{}, &piece, 1};
+  size_t sent = 0;
+  REQUIRE(socket_send_datagrams(tx.h, &to_peer, 1, sent).ok());
+
+  datagram_receive_result last = datagram_receive_result::DATAGRAM_RECEIVE_OK;
+  const auto end               = steady::now() + std::chrono::seconds(2);
+  while (steady::now() < end)
+  {
+    char buffer[4]     = {};
+    datagram_receive r = {buffer, sizeof(buffer), 0, {}, false};
+    size_t n           = 0;
+    const auto st      = socket_receive_datagrams(tx.h, &r, 1, n);
+    last               = st.result;
+    if (!st.ok())
+    {
+      if (st.result != datagram_receive_result::DATAGRAM_RECEIVE_REFUSED)
+        note(
+            "receive after the peer's port closed: result %d, native code %d",
+            static_cast<int>(st.result), st.native_code);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(last == datagram_receive_result::DATAGRAM_RECEIVE_REFUSED);
+
+  // Reported once: the socket keeps working
+  size_t n           = 99;
+  char buffer[4]     = {};
+  datagram_receive r = {buffer, sizeof(buffer), 0, {}, false};
+  CHECK(socket_receive_datagrams(tx.h, &r, 1, n).ok());
+  CHECK(n == 0);
+  socket_close(tx.h, false);
 }

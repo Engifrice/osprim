@@ -854,12 +854,35 @@ namespace osprim
         return a[0] == 0xff;
       }
 
+      /// @brief Whether `ep` is all zero: "the connected peer" as a
+      /// datagram_send destination.
+      inline bool endpoint_is_connected_peer(const ip_endpoint& ep) noexcept
+      {
+        for (const uint8_t b : ep.address)
+          if (b != 0)
+            return false;
+        return ep.port == 0 && ep.scope_id == 0;
+      }
+
+      /// @brief Whether a datagram_send is IPv4 traffic, for its control
+      /// data: from `to`, else from `local`, else from the family.
+      inline bool datagram_is_v4(const datagram_send& r, socket_family f) noexcept
+      {
+        if (!endpoint_is_connected_peer(r.to))
+          return ip_is_v4_mapped(r.to.address);
+        if (!ip_is_unspecified(r.local.address))
+          return ip_is_v4_mapped(r.local.address);
+        return f == socket_family::SOCKET_FAMILY_IPV4_ONLY;
+      }
+
       /// @brief Whether a datagram_send suits a socket of family `f`: its
       /// destination fits, and its local address is unspecified or of the
       /// same IP version as the destination.
       inline bool datagram_fits_family(
           const datagram_send& r, socket_family f) noexcept
       {
+        if (endpoint_is_connected_peer(r.to))
+          return ip_is_unspecified(r.local.address) || ip_fits_family(r.local, f);
         return ip_fits_family(r.to, f)
                && (ip_is_unspecified(r.local.address)
                    || ip_is_v4_mapped(r.local.address)
@@ -908,6 +931,25 @@ namespace osprim
           socket_handle s, bool on) noexcept;
       status<socket_option_result> platform_socket_set_shared_port(
           socket_handle s, bool on) noexcept;
+      status<socket_listen_result> platform_socket_listen(
+          socket_handle s, uint32_t backlog) noexcept;
+      /// @brief `out` receives the accepted native socket, set up like an
+      /// opened one.
+      status<socket_accept_result> platform_socket_accept(
+          socket_handle listener, native_socket_t* out, ip_endpoint* peer) noexcept;
+      /// @pre `peer` fits the socket's family
+      status<socket_connect_result> platform_socket_connect(
+          socket_handle s, const ip_endpoint& peer) noexcept;
+      status<socket_connect_result> platform_socket_connect_check(
+          socket_handle s) noexcept;
+      status<socket_shutdown_result> platform_socket_shutdown(
+          socket_handle s, socket_direction d) noexcept;
+      status<stream_send_result> platform_socket_send_stream(
+          socket_handle s, const socket_buffer* buffers, uint32_t count,
+          size_t* sent) noexcept;
+      status<stream_receive_result> platform_socket_receive_stream(
+          socket_handle s, const socket_mutable_buffer* buffers, uint32_t count,
+          size_t* received) noexcept;
       /// @pre `group` is a multicast address that fits the socket's family
       status<socket_multicast_result> platform_socket_multicast_membership(
           socket_handle s, const ip_endpoint& group, uint32_t interface_index,

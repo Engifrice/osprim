@@ -21,6 +21,13 @@
  *   SIO_TIMESTAMPING (build 20348+: the SO_TIMESTAMP control message holds
  *   QPC ticks). Sends set the source with IP_PKTINFO / IPV6_PKTINFO and
  *   the ECN bits with IP_ECN / IPV6_ECN control messages.
+ * - connections: accept, then FIONBIO and no handle inheritance (set again
+ *   rather than trusting what the accepted socket inherits).
+ *   socket_connect_check uses select with a zero timeout: "writable" means
+ *   connected, "exception" means failed (then SO_ERROR); WSAPoll missed
+ *   failed connects before Windows 10 2004.
+ * - UDP connect turns SIO_UDP_CONNRESET back on: the peer's ICMP "port
+ *   unreachable" then fails the next receive with WSAECONNRESET.
  * - multicast: MCAST_JOIN_GROUP / MCAST_LEAVE_GROUP; IP_MULTICAST_IF takes
  *   an interface index in network byte order (an address in 0.0.0.0/8 is
  *   read as an index).
@@ -181,13 +188,14 @@ namespace osprim
       /// @brief The control data of one datagram to send (source address,
       /// ECN, segment size). Dual-stack sockets take IPv4-level messages for
       /// IPv4 traffic. @return Its size, 0 if the record needs none
-      size_t fill_send_control(const datagram_send& r, send_control* room) noexcept
+      size_t fill_send_control(
+          const datagram_send& r, socket_family f, send_control* room) noexcept
       {
         const bool local = !detail::ip_is_unspecified(r.local.address);
         if (!local && r.ecn == 0 && r.segment_size == 0)
           return 0;
         ::memset(room->bytes, 0, sizeof(room->bytes));
-        const bool v4 = detail::ip_is_v4_mapped(r.to.address);
+        const bool v4 = detail::datagram_is_v4(r, f);
         size_t used   = 0;
         if (local && v4)
         {
@@ -328,6 +336,8 @@ namespace osprim
           return fail(R::DATAGRAM_SEND_ACCESS_DENIED, e);
         case WSAENOBUFS:
           return fail(R::DATAGRAM_SEND_NO_RESOURCES, e);
+        case WSAECONNRESET: // connected socket: the peer's port is closed
+          return fail(R::DATAGRAM_SEND_REFUSED, e);
         default:
           return fail(R::DATAGRAM_SEND_SYSTEM_ERROR, e);
         }
@@ -358,10 +368,11 @@ namespace osprim
             socket_option_result::SOCKET_OPTION_SYSTEM_ERROR, ::WSAGetLastError());
       }
 
-      /// @brief Turns a UDP control code off (SIO_UDP_CONNRESET, SIO_UDP_NETRESET).
-      bool ioctl_off(SOCKET s, DWORD code) noexcept
+      /// @brief Turns a UDP control code on or off (SIO_UDP_CONNRESET,
+      /// SIO_UDP_NETRESET).
+      bool ioctl_set(SOCKET s, DWORD code, bool on) noexcept
       {
-        BOOL value  = FALSE;
+        BOOL value  = on ? TRUE : FALSE;
         DWORD bytes = 0;
         return ::WSAIoctl(
                    s, code, &value, sizeof(value), nullptr, 0, &bytes, nullptr,
@@ -393,6 +404,37 @@ namespace osprim
         }
       }
 
+      status<socket_connect_result> connect_error(int e) noexcept
+      {
+        using R = socket_connect_result;
+        switch (e)
+        {
+        case WSAEWOULDBLOCK:
+        case WSAEALREADY: // connect called again while connecting
+          return fail(R::SOCKET_CONNECT_IN_PROGRESS, e);
+        case WSAEISCONN: // connect called again once connected
+          return {};
+        case WSAECONNREFUSED:
+          return fail(R::SOCKET_CONNECT_REFUSED, e);
+        case WSAENETUNREACH:
+        case WSAEHOSTUNREACH:
+        case WSAENETDOWN:
+        case WSAEHOSTDOWN:
+          return fail(R::SOCKET_CONNECT_UNREACHABLE, e);
+        case WSAETIMEDOUT:
+          return fail(R::SOCKET_CONNECT_TIMED_OUT, e);
+        case WSAEADDRNOTAVAIL:
+        case WSAEADDRINUSE:
+          return fail(R::SOCKET_CONNECT_ADDRESS_UNAVAILABLE, e);
+        case WSAEACCES:
+          return fail(R::SOCKET_CONNECT_ACCESS_DENIED, e);
+        case WSAEAFNOSUPPORT:
+          return fail(R::SOCKET_CONNECT_WRONG_FAMILY, e);
+        default:
+          return fail(R::SOCKET_CONNECT_SYSTEM_ERROR, e);
+        }
+      }
+
       /// @brief Applies the settings every new socket gets.
       /// @return 0 on success, else the error
       int setup(SOCKET s, const socket_desc& desc) noexcept
@@ -414,8 +456,8 @@ namespace osprim
             return ::WSAGetLastError();
         }
         else if (
-            !ioctl_off(s, SIO_UDP_CONNRESET)
-            || (!rio && !ioctl_off(s, SIO_UDP_NETRESET)))
+            !ioctl_set(s, SIO_UDP_CONNRESET, false)
+            || (!rio && !ioctl_set(s, SIO_UDP_NETRESET, false)))
           return ::WSAGetLastError();
         return 0;
       }
@@ -475,6 +517,198 @@ namespace osprim
               reinterpret_cast<const char*>(&l), sizeof(l));
         }
         ::closesocket(as_socket(s.native));
+      }
+
+      /*****************************/
+      /* CONNECTIONS               */
+      /*****************************/
+
+      status<socket_listen_result> platform_socket_listen(
+          socket_handle s, uint32_t backlog) noexcept
+      {
+        const int n = backlog > INT32_MAX ? INT32_MAX : static_cast<int>(backlog);
+        if (::listen(as_socket(s.native), n) == 0)
+          return {};
+        const int e = ::WSAGetLastError();
+        if (e == WSAEADDRINUSE)
+          return fail(socket_listen_result::SOCKET_LISTEN_ADDRESS_IN_USE, e);
+        return fail(socket_listen_result::SOCKET_LISTEN_SYSTEM_ERROR, e);
+      }
+
+      status<socket_accept_result> platform_socket_accept(
+          socket_handle listener, native_socket_t* out, ip_endpoint* peer) noexcept
+      {
+        using R = socket_accept_result;
+        native_address a;
+        int size        = static_cast<int>(sizeof(a));
+        const SOCKET as = ::accept(as_socket(listener.native), &a.base, &size);
+        if (as == INVALID_SOCKET)
+        {
+          const int e = ::WSAGetLastError();
+          switch (e)
+          {
+          case WSAEWOULDBLOCK:
+            return fail(R::SOCKET_ACCEPT_WOULD_BLOCK, e);
+          case WSAECONNRESET: // the peer reset the connection while it waited
+            return fail(R::SOCKET_ACCEPT_ABORTED, e);
+          case WSAEMFILE:
+            return fail(R::SOCKET_ACCEPT_TOO_MANY_OPEN, e);
+          case WSAENOBUFS:
+            return fail(R::SOCKET_ACCEPT_NO_RESOURCES, e);
+          default:
+            return fail(R::SOCKET_ACCEPT_SYSTEM_ERROR, e);
+          }
+        }
+        u_long non_blocking = 1;
+        if (::ioctlsocket(as, FIONBIO, &non_blocking) != 0)
+        {
+          const int e = ::WSAGetLastError();
+          ::closesocket(as);
+          return fail(R::SOCKET_ACCEPT_SYSTEM_ERROR, e);
+        }
+        if (!::SetHandleInformation(
+                reinterpret_cast<HANDLE>(as), HANDLE_FLAG_INHERIT, 0))
+        {
+          const int e = static_cast<int>(::GetLastError());
+          ::closesocket(as);
+          return fail(R::SOCKET_ACCEPT_SYSTEM_ERROR, e);
+        }
+        if (!endpoint_from_native(a, peer))
+          *peer = ip_endpoint{};
+        *out = static_cast<native_socket_t>(as);
+        return {};
+      }
+
+      status<socket_connect_result> platform_socket_connect(
+          socket_handle s, const ip_endpoint& peer) noexcept
+      {
+        const SOCKET sock = as_socket(s.native);
+        native_address a;
+        const socklen_t size = endpoint_to_native(peer, s.family, &a);
+        if (::connect(sock, &a.base, size) != 0)
+          return connect_error(::WSAGetLastError());
+        // A connected UDP socket hears about its one peer only: let its
+        // "port unreachable" through
+        if (s.kind == socket_kind::SOCKET_KIND_DATAGRAM
+            && !ioctl_set(sock, SIO_UDP_CONNRESET, true))
+          return fail(
+              socket_connect_result::SOCKET_CONNECT_SYSTEM_ERROR,
+              ::WSAGetLastError());
+        return {};
+      }
+
+      status<socket_connect_result> platform_socket_connect_check(
+          socket_handle s) noexcept
+      {
+        const SOCKET sock = as_socket(s.native);
+        // Winsock's fd_set is a counted array: one socket in each
+        fd_set writable{};
+        fd_set failed{};
+        writable.fd_count    = 1;
+        writable.fd_array[0] = sock;
+        failed.fd_count      = 1;
+        failed.fd_array[0]   = sock;
+        timeval none{0, 0};
+        if (::select(0, nullptr, &writable, &failed, &none) == SOCKET_ERROR)
+          return fail(
+              socket_connect_result::SOCKET_CONNECT_SYSTEM_ERROR,
+              ::WSAGetLastError());
+        if (failed.fd_count != 0)
+        {
+          int error = 0;
+          if (!get_int(sock, SOL_SOCKET, SO_ERROR, &error))
+            return fail(
+                socket_connect_result::SOCKET_CONNECT_SYSTEM_ERROR,
+                ::WSAGetLastError());
+          return connect_error(error != 0 ? error : WSAECONNREFUSED);
+        }
+        if (writable.fd_count != 0)
+          return {};
+        return fail(socket_connect_result::SOCKET_CONNECT_IN_PROGRESS);
+      }
+
+      status<socket_shutdown_result> platform_socket_shutdown(
+          socket_handle s, socket_direction d) noexcept
+      {
+        const int how = d == socket_direction::SOCKET_DIRECTION_BOTH   ? SD_BOTH
+                        : d == socket_direction::SOCKET_DIRECTION_SEND ? SD_SEND
+                                                                       : SD_RECEIVE;
+        if (::shutdown(as_socket(s.native), how) == 0)
+          return {};
+        const int e = ::WSAGetLastError();
+        if (e == WSAENOTCONN)
+          return fail(socket_shutdown_result::SOCKET_SHUTDOWN_NOT_CONNECTED, e);
+        return fail(socket_shutdown_result::SOCKET_SHUTDOWN_SYSTEM_ERROR, e);
+      }
+
+      /*****************************/
+      /* STREAMS                   */
+      /*****************************/
+
+      status<stream_send_result> platform_socket_send_stream(
+          socket_handle s, const socket_buffer* buffers, uint32_t count,
+          size_t* sent) noexcept
+      {
+        using R = stream_send_result;
+        WSABUF pieces[SOCKET_GATHER_MAX];
+        for (uint32_t i = 0; i < count; ++i)
+          pieces[i] = WSABUF{
+              buffers[i].size,
+              const_cast<char*>(static_cast<const char*>(buffers[i].data))};
+        DWORD bytes = 0;
+        if (::WSASend(
+                as_socket(s.native), pieces, count, &bytes, 0, nullptr, nullptr)
+            == 0)
+        {
+          *sent = bytes;
+          return {};
+        }
+        const int e = ::WSAGetLastError();
+        switch (e)
+        {
+        case WSAEWOULDBLOCK:
+          return fail(R::STREAM_SEND_WOULD_BLOCK, e);
+        case WSAECONNRESET:
+        case WSAECONNABORTED:
+        case WSAENETRESET:
+        case WSAETIMEDOUT:
+          return fail(R::STREAM_SEND_CONNECTION_RESET, e);
+        default:
+          return fail(R::STREAM_SEND_SYSTEM_ERROR, e);
+        }
+      }
+
+      status<stream_receive_result> platform_socket_receive_stream(
+          socket_handle s, const socket_mutable_buffer* buffers, uint32_t count,
+          size_t* received) noexcept
+      {
+        using R = stream_receive_result;
+        WSABUF pieces[SOCKET_GATHER_MAX];
+        for (uint32_t i = 0; i < count; ++i)
+          pieces[i] = WSABUF{buffers[i].size, static_cast<char*>(buffers[i].data)};
+        DWORD bytes = 0;
+        DWORD flags = 0;
+        if (::WSARecv(
+                as_socket(s.native), pieces, count, &bytes, &flags, nullptr, nullptr)
+            == 0)
+        {
+          *received = bytes;
+          return {};
+        }
+        const int e = ::WSAGetLastError();
+        switch (e)
+        {
+        case WSAEWOULDBLOCK:
+          return fail(R::STREAM_RECEIVE_WOULD_BLOCK, e);
+        case WSAECONNRESET:
+        case WSAECONNABORTED:
+        case WSAENETRESET:
+          return fail(R::STREAM_RECEIVE_CONNECTION_RESET, e);
+        case WSAETIMEDOUT:
+          return fail(R::STREAM_RECEIVE_TIMED_OUT, e);
+        default:
+          return fail(R::STREAM_RECEIVE_SYSTEM_ERROR, e);
+        }
       }
 
       status<socket_bind_result> platform_socket_bind(
@@ -793,11 +1027,15 @@ namespace osprim
                 const_cast<char*>(static_cast<const char*>(r.buffers[b].data));
           }
           WSAMSG m{};
-          m.name                    = &address.base;
-          m.namelen                 = endpoint_to_native(r.to, s.family, &address);
+          if (!endpoint_is_connected_peer(
+                  r.to)) // else no address: the connected peer
+          {
+            m.name    = &address.base;
+            m.namelen = endpoint_to_native(r.to, s.family, &address);
+          }
           m.lpBuffers               = pieces;
           m.dwBufferCount           = r.buffer_count == 0 ? 1 : r.buffer_count;
-          const size_t control_size = fill_send_control(r, &control);
+          const size_t control_size = fill_send_control(r, s.family, &control);
           if (control_size != 0)
             m.Control = WSABUF{static_cast<ULONG>(control_size), control.bytes};
           DWORD bytes = 0;
@@ -845,6 +1083,9 @@ namespace osprim
             if (e != WSAEMSGSIZE) // larger than the buffer: filled, rest lost
             {
               *received = i;
+              if (i == 0
+                  && e == WSAECONNRESET) // connected socket: the peer's port is closed
+                return fail(R::DATAGRAM_RECEIVE_REFUSED, e);
               if (i == 0 && e != WSAEWOULDBLOCK)
                 return fail(R::DATAGRAM_RECEIVE_SYSTEM_ERROR, e);
               return {};
