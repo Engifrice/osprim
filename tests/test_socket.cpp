@@ -1727,6 +1727,17 @@ namespace
 {
   constexpr traffic_class CLASS_VIDEO = traffic_class::TRAFFIC_CLASS_VIDEO;
 
+  /// @brief [2001:db8::1]:9, a documentation address.
+  ip_endpoint test_net_v6()
+  {
+    ip_endpoint e = ipv6_loopback(9);
+    e.address[0]  = 0x20;
+    e.address[1]  = 0x01;
+    e.address[2]  = 0x0d;
+    e.address[3]  = 0xb8;
+    return e;
+  }
+
 #if !OSPRIM_OS_WINDOWS
   /// @brief The traffic class byte of one datagram received on `rx`, read
   /// from the OS control message (osprim only reports its ECN bits); -1 if
@@ -1796,21 +1807,28 @@ TEST_CASE("socket: traffic class set and cleared")
       socket_handle h{};
       if (!open_socket(kind, family, h).ok())
         continue; // IPv6 unsupported: reported by the open test
-      // Windows: an unconnected UDP socket names its destination
-      const ip_endpoint to = family == V6 ? ipv6_loopback(9) : ipv4(127, 0, 0, 1, 9);
+      // Windows: an unconnected UDP socket names its destination, which
+      // must be routed through a real interface (qWAVE refuses loopback
+      // with ERROR_NOT_FOUND). Documentation addresses: nothing is sent
+      const ip_endpoint to = family == V6 ? test_net_v6() : ipv4(192, 0, 2, 1, 9);
       const ip_endpoint* destination =
           OSPRIM_OS_WINDOWS && kind == DATAGRAM ? &to : nullptr;
       uint32_t flow = 7;
       const auto r  = socket_set_traffic_class(h, CLASS_VIDEO, destination, flow);
       if (OSPRIM_OS_WINDOWS && !r.ok())
       {
-        // No qWAVE (Windows Server without the feature), or a socket qWAVE
-        // refuses (TCP before connecting; dual-stack with an IPv4 peer)
+        // Refused by design: no qWAVE (Windows Server without the
+        // feature), TCP before connecting, dual-stack sockets with an IPv4
+        // peer; IPv6 without an IPv6 route (CI runners)
         note(
             "qWAVE refused: family %d kind %d, result %d, native code %d",
             static_cast<int>(family), static_cast<int>(kind),
             static_cast<int>(r.result), r.native_code);
         CHECK(flow == 0);
+        // An IPv4 socket with an IPv4 destination must work wherever
+        // qWAVE exists
+        if (family == V4 && kind == DATAGRAM)
+          CHECK(r.result == socket_option_result::SOCKET_OPTION_UNSUPPORTED);
         socket_close(h, false);
         continue;
       }
@@ -1837,6 +1855,27 @@ TEST_CASE("socket: traffic class set and cleared")
     }
   }
 }
+
+#if OSPRIM_OS_WINDOWS
+TEST_CASE("socket: traffic class on a connected UDP socket (Windows)")
+{
+  session s;
+  socket_handle h{};
+  REQUIRE(open_socket(DATAGRAM, V4, h).ok());
+  REQUIRE(socket_connect(h, ipv4(192, 0, 2, 1, 9)).ok());
+  uint32_t flow = 0;
+  const auto r  = socket_set_traffic_class(h, CLASS_VIDEO, nullptr, flow);
+  if (r.result == socket_option_result::SOCKET_OPTION_UNSUPPORTED)
+    note("no qWAVE");
+  else
+  {
+    CHECK(r.ok());
+    CHECK(flow != 0);
+  }
+  socket_clear_traffic_class(h, flow);
+  socket_close(h, false);
+}
+#endif
 
 #if !OSPRIM_OS_WINDOWS
 TEST_CASE("socket: traffic class kept by datagrams sent with ECN")

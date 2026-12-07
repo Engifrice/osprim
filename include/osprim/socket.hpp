@@ -360,8 +360,13 @@ namespace osprim
     ///   on Windows Server unless its feature is installed: UNSUPPORTED).
     ///   An unconnected UDP socket needs one flow per destination; a
     ///   connected or TCP socket passes no destination. `flow` receives the
-    ///   flow's id, for socket_clear_traffic_class(). Windows may still
-    ///   leave packets unmarked, as its QoS policy decides.
+    ///   flow's id, for socket_clear_traffic_class(). Refused
+    ///   (SYSTEM_ERROR): a destination without a route through a real
+    ///   interface (loopback, IPv6 without an IPv6 route: ERROR_NOT_FOUND),
+    ///   TCP before it connects, and the IPv4 peers of dual-stack sockets
+    ///   (qWAVE does not mix families: use an IPV4_ONLY socket for them).
+    ///   Windows may still leave packets unmarked, as its QoS policy
+    ///   decides.
     /// @param destination The peer the class applies to, on Windows for an
     /// unconnected DATAGRAM socket only (nullptr otherwise)
     /// @param flow Receives the id to pass to socket_clear_traffic_class()
