@@ -17,6 +17,10 @@
  *   no batched call). WSARecvMsg is an extension function, looked up once
  *   by initialize(); it reports a truncated datagram as WSAEMSGSIZE, with
  *   the buffer filled.
+ * - extras: IP_PKTINFO / IPV6_PKTINFO, IP_RECVECN / IPV6_RECVECN, and
+ *   SIO_TIMESTAMPING (build 20348+: the SO_TIMESTAMP control message holds
+ *   QPC ticks). Sends set the source with IP_PKTINFO / IPV6_PKTINFO and
+ *   the ECN bits with IP_ECN / IPV6_ECN control messages.
  *********************************************************************/
 #include "internal.hpp"
 
@@ -47,6 +51,24 @@
 #endif
 #ifndef IPV6_DONTFRAG
   #define IPV6_DONTFRAG 14
+#endif
+#ifndef IP_ECN
+  #define IP_ECN 50
+#endif
+#ifndef IPV6_ECN
+  #define IPV6_ECN 50
+#endif
+#ifndef IP_RECVECN
+  #define IP_RECVECN 50
+#endif
+#ifndef IPV6_RECVECN
+  #define IPV6_RECVECN 50
+#endif
+#ifndef SO_TIMESTAMP
+  #define SO_TIMESTAMP 0x300A
+#endif
+#ifndef SIO_TIMESTAMPING
+  #define SIO_TIMESTAMPING _WSAIOW(IOC_VENDOR, 235)
 #endif
 
 namespace osprim
@@ -100,6 +122,156 @@ namespace osprim
           g_recv_msg_error = ::WSAGetLastError();
         }
         ::closesocket(s);
+      }
+
+      /// @brief Ticks per second of QueryPerformanceCounter (initialize()).
+      int64_t g_qpc_hz = 1;
+
+      /// @brief SIO_TIMESTAMPING's input (TIMESTAMPING_CONFIG, mstcpip.h,
+      /// recent SDKs only).
+      struct timestamping_config
+      {
+        ULONG flags;
+        USHORT tx_timestamps_buffered;
+      };
+      constexpr ULONG TIMESTAMPING_RX = 0x1;
+
+      /// @brief Control data of one record (aligned for WSACMSGHDR).
+      template<size_t N>
+      union control_room
+      {
+        WSACMSGHDR align;
+        char bytes[N];
+      };
+      using receive_control = control_room<128>;
+      using send_control    = control_room<96>;
+
+      /// @brief Appends one control message at `*used`.
+      template<size_t N>
+      void push_control(
+          control_room<N>* room, size_t* used, int level, int type, const void* data,
+          size_t size) noexcept
+      {
+        auto* c       = reinterpret_cast<WSACMSGHDR*>(room->bytes + *used);
+        c->cmsg_len   = WSA_CMSG_LEN(size);
+        c->cmsg_level = level;
+        c->cmsg_type  = type;
+        ::memcpy(WSA_CMSG_DATA(c), data, size);
+        *used += WSA_CMSG_SPACE(size);
+      }
+
+      /// @brief The control data of one datagram to send (source address,
+      /// ECN). Dual-stack sockets take IPv4-level messages for IPv4 traffic.
+      /// @return Its size, 0 if the record needs none
+      size_t fill_send_control(const datagram_send& r, send_control* room) noexcept
+      {
+        const bool local = !detail::ip_is_unspecified(r.local.address);
+        if (!local && r.ecn == 0)
+          return 0;
+        ::memset(room->bytes, 0, sizeof(room->bytes));
+        const bool v4 = detail::ip_is_v4_mapped(r.to.address);
+        size_t used   = 0;
+        if (local && v4)
+        {
+          IN_PKTINFO p{};
+          ::memcpy(&p.ipi_addr, r.local.address + 12, 4);
+          push_control(room, &used, IPPROTO_IP, IP_PKTINFO, &p, sizeof(p));
+        }
+        else if (local)
+        {
+          IN6_PKTINFO p{};
+          ::memcpy(&p.ipi6_addr, r.local.address, 16);
+          p.ipi6_ifindex = r.local.scope_id;
+          push_control(room, &used, IPPROTO_IPV6, IPV6_PKTINFO, &p, sizeof(p));
+        }
+        if (r.ecn != 0)
+        {
+          const INT value = r.ecn;
+          if (v4)
+            push_control(room, &used, IPPROTO_IP, IP_ECN, &value, sizeof(value));
+          else
+            push_control(room, &used, IPPROTO_IPV6, IPV6_ECN, &value, sizeof(value));
+        }
+        return used;
+      }
+
+      /// @brief The QPC counter read once per receive call, for timestamps.
+      struct receive_clock
+      {
+        bool read = false;
+        awake_instant awake{};
+        int64_t qpc = 0;
+      };
+
+      /// @brief The awake instant of a QPC timestamp.
+      awake_instant timestamp_to_awake(receive_clock* now, int64_t stamp) noexcept
+      {
+        if (!now->read)
+        {
+          LARGE_INTEGER q;
+          ::QueryPerformanceCounter(&q);
+          now->qpc   = q.QuadPart;
+          now->awake = awake_now();
+          now->read  = true;
+        }
+        const int64_t ticks = now->qpc - stamp;
+        if (ticks <= 0)
+          return now->awake;
+        // Split so that long ages cannot overflow
+        const int64_t age = (ticks / g_qpc_hz) * 1000000000
+                            + (ticks % g_qpc_hz) * 1000000000 / g_qpc_hz;
+        return detail::received_at_from_age(now->awake, age);
+      }
+
+      /// @brief Reads the extras of a received datagram from its control data.
+      void read_control(WSAMSG& m, receive_clock* now, datagram_receive* r) noexcept
+      {
+        if (m.Control.len == 0)
+          return;
+        for (WSACMSGHDR* c = WSA_CMSG_FIRSTHDR(&m); c != nullptr;
+             c             = WSA_CMSG_NXTHDR(&m, c))
+        {
+          const unsigned char* data = WSA_CMSG_DATA(c);
+          if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO)
+          {
+            IN_PKTINFO p;
+            ::memcpy(&p, data, sizeof(p));
+            r->local             = ip_endpoint{};
+            r->local.address[10] = 0xff;
+            r->local.address[11] = 0xff;
+            ::memcpy(r->local.address + 12, &p.ipi_addr, 4);
+            r->interface_index = p.ipi_ifindex;
+            r->present |= datagram_extra::DATAGRAM_EXTRA_LOCAL_ADDRESS;
+          }
+          else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO)
+          {
+            IN6_PKTINFO p;
+            ::memcpy(&p, data, sizeof(p));
+            r->local = ip_endpoint{};
+            ::memcpy(r->local.address, &p.ipi6_addr, 16);
+            r->interface_index = p.ipi6_ifindex;
+            // fe80::/10: link-local, which needs the interface to reply
+            if (r->local.address[0] == 0xfe && (r->local.address[1] & 0xc0) == 0x80)
+              r->local.scope_id = r->interface_index;
+            r->present |= datagram_extra::DATAGRAM_EXTRA_LOCAL_ADDRESS;
+          }
+          else if (
+              (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_ECN)
+              || (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_ECN))
+          {
+            INT value = 0;
+            ::memcpy(&value, data, sizeof(value));
+            r->ecn = static_cast<uint8_t>(value & 3);
+            r->present |= datagram_extra::DATAGRAM_EXTRA_ECN;
+          }
+          else if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SO_TIMESTAMP)
+          {
+            UINT64 ticks = 0;
+            ::memcpy(&ticks, data, sizeof(ticks));
+            r->received_at = timestamp_to_awake(now, static_cast<int64_t>(ticks));
+            r->present |= datagram_extra::DATAGRAM_EXTRA_TIMESTAMP;
+          }
+        }
       }
 
       status<datagram_send_result> send_error(int e) noexcept
@@ -223,6 +395,9 @@ namespace osprim
           return fail(initialize_result::INITIALIZE_SYSTEM_ERROR, r);
         // Not fatal: receives report the lookup error instead
         load_recv_msg();
+        LARGE_INTEGER hz;
+        ::QueryPerformanceFrequency(&hz);
+        g_qpc_hz = hz.QuadPart;
         return {};
       }
 
@@ -384,6 +559,64 @@ namespace osprim
       /* DATAGRAMS                 */
       /*****************************/
 
+      status<socket_option_result> platform_socket_set_receive_extras(
+          socket_handle s, datagram_extra wanted, datagram_extra* granted) noexcept
+      {
+        const SOCKET sock = as_socket(s.native);
+        const bool v4     = s.family != socket_family::SOCKET_FAMILY_IPV6_ONLY;
+        const bool v6     = s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY;
+        int first_error   = 0;
+        const auto note   = [&](bool ok, bool* all) noexcept
+        {
+          if (!ok)
+          {
+            *all        = false;
+            first_error = first_error != 0 ? first_error : ::WSAGetLastError();
+          }
+        };
+
+        struct ip_extra
+        {
+          datagram_extra extra;
+          int v4_name;
+          int v6_name;
+        };
+        const ip_extra table[2] = {
+            {datagram_extra::DATAGRAM_EXTRA_LOCAL_ADDRESS, IP_PKTINFO, IPV6_PKTINFO},
+            {datagram_extra::DATAGRAM_EXTRA_ECN, IP_RECVECN, IPV6_RECVECN},
+        };
+        for (const ip_extra& e : table)
+        {
+          const bool on = datagram_extra_has(wanted, e.extra);
+          bool ok       = true;
+          if (v4)
+            note(set_int(sock, IPPROTO_IP, e.v4_name, on ? 1 : 0), &ok);
+          if (v6)
+            note(set_int(sock, IPPROTO_IPV6, e.v6_name, on ? 1 : 0), &ok);
+          if (on && ok)
+            *granted |= e.extra;
+        }
+
+        // Timestamps: one socket-level control code
+        const bool on =
+            datagram_extra_has(wanted, datagram_extra::DATAGRAM_EXTRA_TIMESTAMP);
+        timestamping_config config{on ? TIMESTAMPING_RX : 0, 0};
+        DWORD bytes = 0;
+        bool ok     = true;
+        note(
+            ::WSAIoctl(
+                sock, SIO_TIMESTAMPING, &config, sizeof(config), nullptr, 0, &bytes,
+                nullptr, nullptr)
+                == 0,
+            &ok);
+        if (on && ok)
+          *granted |= datagram_extra::DATAGRAM_EXTRA_TIMESTAMP;
+
+        if (*granted != wanted)
+          return fail(socket_option_result::SOCKET_OPTION_UNSUPPORTED, first_error);
+        return {};
+      }
+
       status<datagram_send_result> platform_socket_send_datagrams(
           socket_handle s, const datagram_send* records, size_t count,
           size_t* sent) noexcept
@@ -391,10 +624,11 @@ namespace osprim
         const SOCKET sock = as_socket(s.native);
         WSABUF pieces[SOCKET_GATHER_MAX];
         native_address address;
+        send_control control;
         for (size_t i = 0; i < count; ++i)
         {
           const datagram_send& r = records[i];
-          if (!ip_fits_family(r.to, s.family))
+          if (!datagram_fits_family(r, s.family))
           {
             *sent = i;
             return fail(datagram_send_result::DATAGRAM_SEND_WRONG_FAMILY);
@@ -410,11 +644,14 @@ namespace osprim
                 const_cast<char*>(static_cast<const char*>(r.buffers[b].data));
           }
           WSAMSG m{};
-          m.name          = &address.base;
-          m.namelen       = endpoint_to_native(r.to, s.family, &address);
-          m.lpBuffers     = pieces;
-          m.dwBufferCount = r.buffer_count == 0 ? 1 : r.buffer_count;
-          DWORD bytes     = 0;
+          m.name                    = &address.base;
+          m.namelen                 = endpoint_to_native(r.to, s.family, &address);
+          m.lpBuffers               = pieces;
+          m.dwBufferCount           = r.buffer_count == 0 ? 1 : r.buffer_count;
+          const size_t control_size = fill_send_control(r, &control);
+          if (control_size != 0)
+            m.Control = WSABUF{static_cast<ULONG>(control_size), control.bytes};
+          DWORD bytes = 0;
           if (::WSASendMsg(sock, &m, 0, &bytes, nullptr, nullptr) != 0)
           {
             *sent = i;
@@ -434,6 +671,8 @@ namespace osprim
           return fail(R::DATAGRAM_RECEIVE_SYSTEM_ERROR, g_recv_msg_error);
         const SOCKET sock = as_socket(s.native);
         native_address address;
+        receive_control control;
+        receive_clock now;
         for (size_t i = 0; i < count; ++i)
         {
           datagram_receive& r = records[i];
@@ -443,7 +682,9 @@ namespace osprim
           m.namelen       = static_cast<INT>(sizeof(address));
           m.lpBuffers     = &piece;
           m.dwBufferCount = 1;
-          DWORD bytes     = 0;
+          m.Control =
+              WSABUF{static_cast<ULONG>(sizeof(control.bytes)), control.bytes};
+          DWORD bytes = 0;
           if (g_recv_msg(sock, &m, &bytes, nullptr, nullptr) == 0)
           {
             r.size      = bytes;
@@ -464,6 +705,12 @@ namespace osprim
           }
           if (!endpoint_from_native(address, &r.from))
             r.from = ip_endpoint{};
+          r.present         = datagram_extra::DATAGRAM_EXTRA_NONE;
+          r.ecn             = 0;
+          r.local           = ip_endpoint{};
+          r.interface_index = 0;
+          r.received_at     = awake_instant{0};
+          read_control(m, &now, &r);
         }
         *received = count;
         return {};

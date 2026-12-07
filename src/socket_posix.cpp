@@ -18,6 +18,12 @@
  *   gather pieces of up to SOCKET_BATCH_CHUNK records live on the stack.
  *   A send that stops partway is retried from the first unsent record, so
  *   the error returned is the one of that record.
+ * - extras: IP_PKTINFO (Linux) / IP_RECVPKTINFO (Apple) and
+ *   IPV6_RECVPKTINFO; IP_RECVTOS and IPV6_RECVTCLASS; SO_TIMESTAMPNS (wall
+ *   clock, Linux) / SO_TIMESTAMP_MONOTONIC (mach_absolute_time, Apple).
+ *   Sends set the source with IP_PKTINFO / IPV6_PKTINFO and the ECN bits
+ *   with IP_TOS / IPV6_TCLASS control messages. Apple refuses IPv4-level
+ *   options on IPv6 sockets: a dual-stack socket only uses the IPv6 ones.
  *********************************************************************/
 #if !defined(_GNU_SOURCE) && !defined(__APPLE__)
   #define _GNU_SOURCE 1 // recvmmsg, sendmmsg
@@ -38,7 +44,12 @@
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
+
+#if OSPRIM_OS_APPLE
+  #include <mach/mach_time.h>
+#endif
 
 #if OSPRIM_OS_LINUX || OSPRIM_OS_ANDROID
   // Values from the kernel's uapi headers, for older libc headers
@@ -62,6 +73,13 @@
   // netinet/in.h, macOS 11 and later
   #ifndef IP_DONTFRAG
     #define IP_DONTFRAG 28
+  #endif
+  // sys/socket.h (outside the strict POSIX names)
+  #ifndef SO_TIMESTAMP_MONOTONIC
+    #define SO_TIMESTAMP_MONOTONIC 0x0800
+  #endif
+  #ifndef SCM_TIMESTAMP_MONOTONIC
+    #define SCM_TIMESTAMP_MONOTONIC 0x04
   #endif
 #endif
 
@@ -150,6 +168,179 @@ namespace osprim
       }
 #endif
 
+      /// @brief Control data of one record (aligned for cmsghdr). Receive:
+      /// packet info (IPv6 is the largest), the traffic class and a
+      /// timestamp. Send: packet info and the traffic class.
+      template<size_t N>
+      union control_room
+      {
+        cmsghdr align;
+        unsigned char bytes[N];
+      };
+      using receive_control = control_room<128>;
+      using send_control    = control_room<96>;
+
+      /// @brief True if the IPv4-level options and control messages apply
+      /// to IPv4 traffic of a socket of family `f`.
+      constexpr bool ipv4_level(socket_family f) noexcept
+      {
+        return f == socket_family::SOCKET_FAMILY_IPV4_ONLY
+               || (f == socket_family::SOCKET_FAMILY_IPV6_DUAL && !OSPRIM_OS_APPLE);
+      }
+
+      /// @brief Appends one control message at `*used`.
+      template<size_t N>
+      void push_control(
+          control_room<N>* room, size_t* used, int level, int type, const void* data,
+          size_t size) noexcept
+      {
+        auto* c       = reinterpret_cast<cmsghdr*>(room->bytes + *used);
+        c->cmsg_len   = static_cast<decltype(c->cmsg_len)>(CMSG_LEN(size));
+        c->cmsg_level = level;
+        c->cmsg_type  = type;
+        ::memcpy(CMSG_DATA(c), data, size);
+        *used += CMSG_SPACE(size);
+      }
+
+      /// @brief The control data of one datagram to send (source address,
+      /// ECN). @return Its size, 0 if the record needs none
+      size_t fill_send_control(
+          const datagram_send& r, socket_family f, send_control* room) noexcept
+      {
+        const bool local = !detail::ip_is_unspecified(r.local.address);
+        if (!local && r.ecn == 0)
+          return 0;
+        ::memset(room->bytes, 0, sizeof(room->bytes));
+        // IPv4 destinations use IPv4-level messages where the socket takes them
+        const bool v4 = detail::ip_is_v4_mapped(r.to.address) && ipv4_level(f);
+        size_t used   = 0;
+        if (local && v4)
+        {
+          in_pktinfo p{};
+          ::memcpy(&p.ipi_spec_dst, r.local.address + 12, 4);
+          push_control(room, &used, IPPROTO_IP, IP_PKTINFO, &p, sizeof(p));
+        }
+        else if (local)
+        {
+          in6_pktinfo p{};
+          ::memcpy(&p.ipi6_addr, r.local.address, 16);
+          p.ipi6_ifindex = r.local.scope_id;
+          push_control(room, &used, IPPROTO_IPV6, IPV6_PKTINFO, &p, sizeof(p));
+        }
+        if (r.ecn != 0)
+        {
+          const int value = r.ecn;
+          if (v4)
+            push_control(room, &used, IPPROTO_IP, IP_TOS, &value, sizeof(value));
+          else
+            push_control(
+                room, &used, IPPROTO_IPV6, IPV6_TCLASS, &value, sizeof(value));
+        }
+        return used;
+      }
+
+      /// @brief The OS clock read once per receive call, for timestamps.
+      struct receive_clock
+      {
+        bool read = false;
+        awake_instant awake{};
+        /// @brief Linux: wall nanoseconds; Apple: mach ticks
+        int64_t os_now = 0;
+      };
+
+      /// @brief The awake instant of an OS timestamp.
+      /// @param stamp Linux: wall nanoseconds; Apple: mach ticks
+      awake_instant timestamp_to_awake(receive_clock* now, int64_t stamp) noexcept
+      {
+        if (!now->read)
+        {
+#if OSPRIM_OS_APPLE
+          now->os_now = static_cast<int64_t>(::mach_absolute_time());
+#else
+          now->os_now = wall_now().ns;
+#endif
+          now->awake = awake_now();
+          now->read  = true;
+        }
+        int64_t age = now->os_now - stamp;
+#if OSPRIM_OS_APPLE
+        if (age > 0)
+          age = static_cast<int64_t>(
+              static_cast<uint64_t>(age) * detail::g_clock.mach_numer
+              / detail::g_clock.mach_denom);
+#endif
+        return detail::received_at_from_age(now->awake, age);
+      }
+
+      /// @brief Reads the extras of a received datagram from its control data.
+      void read_control(msghdr& m, receive_clock* now, datagram_receive* r) noexcept
+      {
+        if (m.msg_controllen == 0)
+          return;
+        for (cmsghdr* c = CMSG_FIRSTHDR(&m); c != nullptr; c = CMSG_NXTHDR(&m, c))
+        {
+          const unsigned char* data = CMSG_DATA(c);
+          if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO)
+          {
+            in_pktinfo p;
+            ::memcpy(&p, data, sizeof(p));
+            r->local             = ip_endpoint{};
+            r->local.address[10] = 0xff;
+            r->local.address[11] = 0xff;
+            ::memcpy(r->local.address + 12, &p.ipi_addr, 4);
+            r->interface_index = static_cast<uint32_t>(p.ipi_ifindex);
+            r->present |= datagram_extra::DATAGRAM_EXTRA_LOCAL_ADDRESS;
+          }
+          else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO)
+          {
+            in6_pktinfo p;
+            ::memcpy(&p, data, sizeof(p));
+            r->local = ip_endpoint{};
+            ::memcpy(r->local.address, &p.ipi6_addr, 16);
+            r->interface_index = static_cast<uint32_t>(p.ipi6_ifindex);
+            // fe80::/10: link-local, which needs the interface to reply
+            if (r->local.address[0] == 0xfe && (r->local.address[1] & 0xc0) == 0x80)
+              r->local.scope_id = r->interface_index;
+            r->present |= datagram_extra::DATAGRAM_EXTRA_LOCAL_ADDRESS;
+          }
+#if OSPRIM_OS_APPLE
+          else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVTOS)
+#else
+          else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS)
+#endif
+          {
+            r->ecn = static_cast<uint8_t>(data[0] & 3u);
+            r->present |= datagram_extra::DATAGRAM_EXTRA_ECN;
+          }
+          else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_TCLASS)
+          {
+            int value = 0;
+            ::memcpy(&value, data, sizeof(value));
+            r->ecn = static_cast<uint8_t>(value & 3);
+            r->present |= datagram_extra::DATAGRAM_EXTRA_ECN;
+          }
+#if OSPRIM_OS_APPLE
+          else if (
+              c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMP_MONOTONIC)
+          {
+            uint64_t ticks = 0;
+            ::memcpy(&ticks, data, sizeof(ticks));
+            r->received_at = timestamp_to_awake(now, static_cast<int64_t>(ticks));
+            r->present |= datagram_extra::DATAGRAM_EXTRA_TIMESTAMP;
+          }
+#else
+          else if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS)
+          {
+            timespec t;
+            ::memcpy(&t, data, sizeof(t));
+            r->received_at = timestamp_to_awake(
+                now, static_cast<int64_t>(t.tv_sec) * 1000000000 + t.tv_nsec);
+            r->present |= datagram_extra::DATAGRAM_EXTRA_TIMESTAMP;
+          }
+#endif
+        }
+      }
+
       /// @brief Gather pieces one record takes: an empty datagram is sent
       /// as one zero-length piece (Apple refuses a message with none).
       size_t pieces_of(const datagram_send& r) noexcept
@@ -161,7 +352,8 @@ namespace osprim
       /// @param pieces Room for pieces_of(r) entries
       void fill_send(
           msghdr& m, const datagram_send& r, socket_family f,
-          detail::native_address* address, iovec* pieces) noexcept
+          detail::native_address* address, iovec* pieces,
+          send_control* control) noexcept
       {
         static char empty = 0;
         m                 = msghdr{};
@@ -175,12 +367,18 @@ namespace osprim
         }
         m.msg_iov    = pieces;
         m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(pieces_of(r));
+        const size_t control_size = fill_send_control(r, f, control);
+        if (control_size != 0)
+        {
+          m.msg_control    = control->bytes;
+          m.msg_controllen = static_cast<decltype(m.msg_controllen)>(control_size);
+        }
       }
 
       /// @brief The native header of one datagram to receive.
       void fill_receive(
           msghdr& m, const datagram_receive& r, detail::native_address* address,
-          iovec* piece) noexcept
+          iovec* piece, receive_control* control) noexcept
       {
         m               = msghdr{};
         m.msg_name      = &address->base;
@@ -189,18 +387,27 @@ namespace osprim
         piece->iov_len  = r.capacity;
         m.msg_iov       = piece;
         m.msg_iovlen    = 1;
+        m.msg_control   = control->bytes;
+        m.msg_controllen =
+            static_cast<decltype(m.msg_controllen)>(sizeof(control->bytes));
       }
 
       /// @brief Fills a record from a received header; `size` is the number
       /// of bytes copied.
       void finish_receive(
-          const msghdr& m, const detail::native_address& address, size_t size,
-          datagram_receive* r) noexcept
+          msghdr& m, const detail::native_address& address, size_t size,
+          receive_clock* now, datagram_receive* r) noexcept
       {
-        r->size      = static_cast<uint32_t>(size);
-        r->truncated = (m.msg_flags & MSG_TRUNC) != 0;
+        r->size            = static_cast<uint32_t>(size);
+        r->truncated       = (m.msg_flags & MSG_TRUNC) != 0;
+        r->present         = datagram_extra::DATAGRAM_EXTRA_NONE;
+        r->ecn             = 0;
+        r->local           = ip_endpoint{};
+        r->interface_index = 0;
+        r->received_at     = awake_instant{0};
         if (!detail::endpoint_from_native(address, &r->from))
           r->from = ip_endpoint{};
+        read_control(m, now, r);
       }
 
       status<datagram_send_result> send_error(int e) noexcept
@@ -454,14 +661,74 @@ namespace osprim
       /* DATAGRAMS                 */
       /*****************************/
 
+      status<socket_option_result> platform_socket_set_receive_extras(
+          socket_handle s, datagram_extra wanted, datagram_extra* granted) noexcept
+      {
+        struct option
+        {
+          int level;
+          int name;
+        };
+        struct extra_options
+        {
+          datagram_extra extra;
+          option v4; ///< level 0: none
+          option v6;
+        };
+#if OSPRIM_OS_APPLE
+        constexpr int V4_PKTINFO = IP_RECVPKTINFO;
+        const option timestamp   = {SOL_SOCKET, SO_TIMESTAMP_MONOTONIC};
+#else
+        constexpr int V4_PKTINFO = IP_PKTINFO;
+        const option timestamp   = {SOL_SOCKET, SO_TIMESTAMPNS};
+#endif
+        const extra_options table[3] = {
+            {datagram_extra::DATAGRAM_EXTRA_LOCAL_ADDRESS,
+             {IPPROTO_IP, V4_PKTINFO},
+             {IPPROTO_IPV6, IPV6_RECVPKTINFO}},
+            {datagram_extra::DATAGRAM_EXTRA_ECN,
+             {IPPROTO_IP, IP_RECVTOS},
+             {IPPROTO_IPV6, IPV6_RECVTCLASS}},
+            // Socket level: one option covers both IP versions
+            {datagram_extra::DATAGRAM_EXTRA_TIMESTAMP, timestamp, {0, 0}},
+        };
+        const bool v4   = ipv4_level(s.family);
+        const bool v6   = s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY;
+        int first_error = 0;
+        for (const extra_options& e : table)
+        {
+          const bool on           = datagram_extra_has(wanted, e.extra);
+          bool ok                 = true;
+          const bool socket_level = e.v4.level == SOL_SOCKET;
+          if ((v4 || socket_level)
+              && !set_int(s.native, e.v4.level, e.v4.name, on ? 1 : 0))
+          {
+            ok          = false;
+            first_error = first_error != 0 ? first_error : errno;
+          }
+          if (v6 && !socket_level
+              && !set_int(s.native, e.v6.level, e.v6.name, on ? 1 : 0))
+          {
+            ok          = false;
+            first_error = first_error != 0 ? first_error : errno;
+          }
+          if (on && ok)
+            *granted |= e.extra;
+        }
+        if (*granted != wanted)
+          return fail(socket_option_result::SOCKET_OPTION_UNSUPPORTED, first_error);
+        return {};
+      }
+
       status<datagram_send_result> platform_socket_send_datagrams(
           socket_handle s, const datagram_send* records, size_t count,
           size_t* sent) noexcept
       {
-        // One chunk of native bookkeeping: about 10 KiB of stack
+        // One chunk of native bookkeeping: about 16 KiB of stack
         msghdr_entry msgs[SOCKET_BATCH_CHUNK];
         native_address addresses[SOCKET_BATCH_CHUNK];
         iovec pieces[IOV_POOL];
+        send_control controls[SOCKET_BATCH_CHUNK];
 
         size_t done = 0;
         while (done < count)
@@ -472,9 +739,11 @@ namespace osprim
           while (done + n < count && n < SOCKET_BATCH_CHUNK)
           {
             const datagram_send& r = records[done + n];
-            if (!ip_fits_family(r.to, s.family) || used + pieces_of(r) > IOV_POOL)
+            if (!datagram_fits_family(r, s.family) || used + pieces_of(r) > IOV_POOL)
               break;
-            fill_send(header_of(msgs[n]), r, s.family, &addresses[n], pieces + used);
+            fill_send(
+                header_of(msgs[n]), r, s.family, &addresses[n], pieces + used,
+                &controls[n]);
             used += pieces_of(r);
             ++n;
           }
@@ -517,9 +786,12 @@ namespace osprim
           socket_handle s, datagram_receive* records, size_t count,
           size_t* received) noexcept
       {
+        // One chunk of native bookkeeping: about 14 KiB of stack
         msghdr_entry msgs[SOCKET_BATCH_CHUNK];
         native_address addresses[SOCKET_BATCH_CHUNK];
         iovec pieces[SOCKET_BATCH_CHUNK];
+        receive_control controls[SOCKET_BATCH_CHUNK];
+        receive_clock now;
 
         size_t done = 0;
         while (done < count)
@@ -528,7 +800,8 @@ namespace osprim
               count - done < SOCKET_BATCH_CHUNK ? count - done : SOCKET_BATCH_CHUNK;
           for (size_t i = 0; i < n; ++i)
             fill_receive(
-                header_of(msgs[i]), records[done + i], &addresses[i], &pieces[i]);
+                header_of(msgs[i]), records[done + i], &addresses[i], &pieces[i],
+                &controls[i]);
 
           size_t got = 0;
           int e      = 0;
@@ -545,7 +818,7 @@ namespace osprim
               break;
             }
             finish_receive(
-                msgs[got], addresses[got], static_cast<size_t>(r),
+                msgs[got], addresses[got], static_cast<size_t>(r), &now,
                 &records[done + got]);
             ++got;
           }
@@ -567,7 +840,8 @@ namespace osprim
           }
           for (size_t i = 0; i < got; ++i)
             finish_receive(
-                msgs[i].msg_hdr, addresses[i], msgs[i].msg_len, &records[done + i]);
+                msgs[i].msg_hdr, addresses[i], msgs[i].msg_len, &now,
+                &records[done + i]);
 #endif
           done += got;
           if (got < n)

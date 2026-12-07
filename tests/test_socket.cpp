@@ -787,3 +787,246 @@ TEST_CASE("datagrams: dual-stack and IPv6 sockets")
   socket_close(b.h, false);
   socket_close(a.h, false);
 }
+
+/*****************************/
+/* DATAGRAM EXTRAS           */
+/*****************************/
+
+namespace
+{
+  constexpr datagram_extra EXTRA_LOCAL =
+      datagram_extra::DATAGRAM_EXTRA_LOCAL_ADDRESS;
+  constexpr datagram_extra EXTRA_ECN = datagram_extra::DATAGRAM_EXTRA_ECN;
+  constexpr datagram_extra EXTRA_TIMESTAMP =
+      datagram_extra::DATAGRAM_EXTRA_TIMESTAMP;
+  constexpr datagram_extra EXTRA_ALL = EXTRA_LOCAL | EXTRA_ECN | EXTRA_TIMESTAMP;
+
+  /// @brief Turns every extra on, noting what was refused.
+  datagram_extra enable_extras(socket_handle h)
+  {
+    datagram_extra granted{};
+    const auto r = socket_set_receive_extras(h, EXTRA_ALL, granted);
+    if (!r.ok())
+      note(
+          "extras refused: wanted 0x%x, granted 0x%x, native code %d",
+          static_cast<unsigned>(EXTRA_ALL), static_cast<unsigned>(granted),
+          r.native_code);
+    CHECK(r.ok() == (granted == EXTRA_ALL));
+    return granted;
+  }
+
+  /// @brief Sends one byte from `tx` to `rx` with `ecn` and `local`, and
+  /// receives it with its extras.
+  datagram_receive round_trip(
+      const bound_udp& tx, const bound_udp& rx, uint8_t ecn,
+      const ip_endpoint& local, char* buffer)
+  {
+    const char byte           = 'e';
+    const socket_buffer piece = {&byte, 1};
+    datagram_send record      = one_piece(rx.ep, piece);
+    record.ecn                = ecn;
+    record.local              = local;
+    size_t sent               = 0;
+    const auto r              = socket_send_datagrams(tx.h, &record, 1, sent);
+    if (!r.ok())
+      note(
+          "send with extras refused: result %d, native code %d",
+          static_cast<int>(r.result), r.native_code);
+    REQUIRE(r.ok());
+    datagram_receive received = {buffer, 4, 0, {}, false};
+    REQUIRE(receive_until(rx.h, &received, 1) == 1);
+    return received;
+  }
+} // namespace
+
+TEST_CASE("datagram extras: flags")
+{
+  CHECK((EXTRA_LOCAL | EXTRA_ECN) != EXTRA_LOCAL);
+  CHECK(datagram_extra_has(EXTRA_ALL, EXTRA_ECN));
+  CHECK_FALSE(datagram_extra_has(EXTRA_LOCAL, EXTRA_ECN));
+  CHECK((EXTRA_ALL & ~EXTRA_ECN) == (EXTRA_LOCAL | EXTRA_TIMESTAMP));
+  CHECK(~datagram_extra::DATAGRAM_EXTRA_NONE == EXTRA_ALL);
+  datagram_extra e = datagram_extra::DATAGRAM_EXTRA_NONE;
+  e |= EXTRA_TIMESTAMP;
+  CHECK(e == EXTRA_TIMESTAMP);
+  e &= EXTRA_LOCAL;
+  CHECK(e == datagram_extra::DATAGRAM_EXTRA_NONE);
+
+  CHECK(detail::ip_is_unspecified(ipv6_any().address));
+  CHECK(detail::ip_is_unspecified(ipv4(0, 0, 0, 0).address));
+  CHECK_FALSE(detail::ip_is_unspecified(ipv4(127, 0, 0, 1).address));
+  CHECK_FALSE(detail::ip_is_unspecified(ipv6_loopback().address));
+
+  CHECK(detail::received_at_from_age(awake_instant{1000}, 300).ns == 700);
+  CHECK(detail::received_at_from_age(awake_instant{1000}, -5).ns == 1000);
+}
+
+TEST_CASE("datagram extras: IPv4 arrival address, ECN and timestamps")
+{
+  session s;
+  const bound_udp rx           = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_udp tx           = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const datagram_extra granted = enable_extras(rx.h);
+#if OSPRIM_OS_WINDOWS
+  // SIO_TIMESTAMPING needs build 20348 (Windows 11, Server 2022)
+  CHECK(datagram_extra_has(granted, EXTRA_LOCAL | EXTRA_ECN));
+#else
+  CHECK(granted == EXTRA_ALL);
+#endif
+
+  char buffer[4]             = {};
+  const awake_instant before = awake_now();
+  const datagram_receive r   = round_trip(tx, rx, 1, ip_endpoint{}, buffer);
+  const awake_instant after  = awake_now();
+  CHECK(r.size == 1);
+
+  REQUIRE(datagram_extra_has(r.present, EXTRA_LOCAL));
+  CHECK(is_ipv4_loopback(r.local));
+  CHECK(r.local.port == 0);
+  CHECK(r.interface_index != 0);
+
+#if OSPRIM_OS_WINDOWS
+  if (!datagram_extra_has(r.present, EXTRA_ECN))
+    note("Windows reported no ECN on loopback");
+  else
+    CHECK(r.ecn == 1);
+#else
+  REQUIRE(datagram_extra_has(r.present, EXTRA_ECN));
+  CHECK(r.ecn == 1);
+#endif
+
+  if (datagram_extra_has(granted, EXTRA_TIMESTAMP))
+  {
+#if OSPRIM_OS_WINDOWS
+    if (!datagram_extra_has(r.present, EXTRA_TIMESTAMP))
+      note("Windows reported no timestamp on loopback");
+#else
+    REQUIRE(datagram_extra_has(r.present, EXTRA_TIMESTAMP));
+#endif
+    if (datagram_extra_has(r.present, EXTRA_TIMESTAMP))
+    {
+      // Never after the receive, and not before the send (2 ms of slack
+      // for the conversion between clocks)
+      CHECK(r.received_at <= after);
+      CHECK(r.received_at.ns >= before.ns - 2000000);
+      note(
+          "timestamp: %lld us after the send, %lld us before the end of the receive",
+          static_cast<long long>((r.received_at.ns - before.ns) / 1000),
+          static_cast<long long>((after.ns - r.received_at.ns) / 1000));
+    }
+  }
+
+  // Turning the extras off: nothing is reported any more
+  datagram_extra none{};
+  REQUIRE(socket_set_receive_extras(rx.h, datagram_extra::DATAGRAM_EXTRA_NONE, none)
+              .ok());
+  CHECK(none == datagram_extra::DATAGRAM_EXTRA_NONE);
+  const datagram_receive plain = round_trip(tx, rx, 0, ip_endpoint{}, buffer);
+  CHECK(plain.present == datagram_extra::DATAGRAM_EXTRA_NONE);
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+}
+
+TEST_CASE("datagram extras: choosing the source address")
+{
+  session s;
+  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_udp tx = udp_bind(V4, ipv4(0, 0, 0, 0)); // any address
+#if OSPRIM_OS_APPLE
+  // Only 127.0.0.1 is configured on Apple's loopback interface
+  const ip_endpoint source = ipv4(127, 0, 0, 1);
+#else
+  // The whole 127.0.0.0/8 network is local on Linux and Windows
+  const ip_endpoint source = ipv4(127, 0, 0, 2);
+#endif
+  char buffer[4]           = {};
+  const datagram_receive r = round_trip(tx, rx, 0, source, buffer);
+  CHECK(::memcmp(r.from.address, source.address, 16) == 0);
+  CHECK(r.from.port == tx.ep.port);
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+}
+
+TEST_CASE("datagram extras: a local address of the other IP version stops the batch")
+{
+  session s;
+  socket_handle probe{};
+  if (!open_socket(DATAGRAM, DUAL, probe).ok())
+    return;
+  socket_close(probe, false);
+  const bound_udp rx        = udp_bind(DUAL, ipv4(127, 0, 0, 1));
+  const bound_udp tx        = udp_bind(DUAL, ipv6_any());
+  const char byte           = 'x';
+  const socket_buffer piece = {&byte, 1};
+  datagram_send record      = one_piece(rx.ep, piece);
+  record.local              = ipv6_loopback();
+  size_t sent               = 99;
+  CHECK(
+      socket_send_datagrams(tx.h, &record, 1, sent).result
+      == datagram_send_result::DATAGRAM_SEND_WRONG_FAMILY);
+  CHECK(sent == 0);
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+}
+
+TEST_CASE("datagram extras: dual-stack and IPv6 sockets")
+{
+  session s;
+  char buffer[4] = {};
+  socket_handle probe{};
+  if (open_socket(DATAGRAM, DUAL, probe).ok())
+  {
+    socket_close(probe, false);
+    // IPv4 traffic on a dual-stack socket
+    const bound_udp rx           = udp_bind(DUAL, ipv4(127, 0, 0, 1));
+    const bound_udp tx           = udp_bind(DUAL, ipv4(127, 0, 0, 1));
+    const datagram_extra granted = enable_extras(rx.h);
+    CHECK(datagram_extra_has(granted, EXTRA_LOCAL | EXTRA_ECN));
+#if OSPRIM_OS_APPLE
+    // The source address would go in an IPv6-level message there: not sent
+    const ip_endpoint source = ip_endpoint{};
+#else
+    const ip_endpoint source = ipv4(127, 0, 0, 1);
+#endif
+    const datagram_receive r = round_trip(tx, rx, 2, source, buffer);
+#if OSPRIM_OS_APPLE
+    // Apple only takes IPv6-level options on IPv6 sockets: whether they
+    // cover IPv4 traffic is what this reports
+    note(
+        "Apple dual-stack, IPv4 traffic: extras present 0x%x, ecn %u",
+        static_cast<unsigned>(r.present), static_cast<unsigned>(r.ecn));
+#else
+    REQUIRE(datagram_extra_has(r.present, EXTRA_LOCAL));
+    CHECK(is_ipv4_loopback(r.local));
+  #if OSPRIM_OS_WINDOWS
+    if (datagram_extra_has(r.present, EXTRA_ECN))
+      CHECK(r.ecn == 2);
+  #else
+    REQUIRE(datagram_extra_has(r.present, EXTRA_ECN));
+    CHECK(r.ecn == 2);
+  #endif
+#endif
+    socket_close(tx.h, false);
+    socket_close(rx.h, false);
+  }
+
+  if (!ipv6_loopback_available())
+    return;
+  const bound_udp rx           = udp_bind(V6, ipv6_loopback());
+  const bound_udp tx           = udp_bind(V6, ipv6_loopback());
+  const datagram_extra granted = enable_extras(rx.h);
+  CHECK(datagram_extra_has(granted, EXTRA_LOCAL | EXTRA_ECN));
+  const datagram_receive r = round_trip(tx, rx, 1, ipv6_loopback(), buffer);
+  REQUIRE(datagram_extra_has(r.present, EXTRA_LOCAL));
+  CHECK(::memcmp(r.local.address, ipv6_loopback().address, 16) == 0);
+  CHECK(r.interface_index != 0);
+#if OSPRIM_OS_WINDOWS
+  if (datagram_extra_has(r.present, EXTRA_ECN))
+    CHECK(r.ecn == 1);
+#else
+  REQUIRE(datagram_extra_has(r.present, EXTRA_ECN));
+  CHECK(r.ecn == 1);
+#endif
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+}

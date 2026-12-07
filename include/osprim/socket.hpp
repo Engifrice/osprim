@@ -20,6 +20,7 @@
  * | Several programs on one UDP port             | socket_set_shared_port()                |
  * | Send or receive UDP datagrams in batches     | socket_send_datagrams(),                |
  * |                                              | socket_receive_datagrams()              |
+ * | Arrival address, ECN, receive timestamps     | socket_set_receive_extras()             |
  * | Call a platform API on the socket            | socket_native()                         |
  *
  * Rules:
@@ -52,6 +53,7 @@
 #define OSPRIM_SOCKET_HPP
 
 #include <osprim/base.hpp>
+#include <osprim/clock.hpp>
 #include <osprim/platform.hpp>
 
 #include <stddef.h>
@@ -336,7 +338,60 @@ namespace osprim
       /// @brief `buffer_count` pieces (0: an empty datagram)
       const socket_buffer* buffers;
       uint32_t buffer_count;
+      /// @brief The local address to send from (IP_PKTINFO, IPV6_PKTINFO),
+      /// for servers bound to "any address" that must reply from the
+      /// address a request arrived on. All zero (or ::ffff:0.0.0.0): the
+      /// OS chooses. The port is ignored; for IPv6, `scope_id` names the
+      /// interface to send on (0: any).
+      ip_endpoint local;
+      /// @brief ECN codepoint in the two low bits (1 ECT(1), 2 ECT(0),
+      /// 3 CE). 0: not ECN-capable, and no control data is sent.
+      uint8_t ecn;
     };
+
+    /// @brief The extras a received datagram can carry (a set of bits).
+    enum class datagram_extra : uint8_t
+    {
+      DATAGRAM_EXTRA_NONE = 0,
+      /// @brief The local address and interface the datagram arrived on
+      DATAGRAM_EXTRA_LOCAL_ADDRESS = 1u << 0,
+      /// @brief The ECN codepoint of the datagram
+      DATAGRAM_EXTRA_ECN = 1u << 1,
+      /// @brief When the OS received the datagram
+      DATAGRAM_EXTRA_TIMESTAMP = 1u << 2,
+    };
+
+    constexpr datagram_extra operator|(datagram_extra a, datagram_extra b) noexcept
+    {
+      return static_cast<datagram_extra>(
+          static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+    }
+    constexpr datagram_extra operator&(datagram_extra a, datagram_extra b) noexcept
+    {
+      return static_cast<datagram_extra>(
+          static_cast<uint8_t>(a) & static_cast<uint8_t>(b));
+    }
+    constexpr datagram_extra operator~(datagram_extra a) noexcept
+    {
+      return static_cast<datagram_extra>(
+          static_cast<uint8_t>(~static_cast<uint8_t>(a)) & 0x07u);
+    }
+    constexpr datagram_extra& operator|=(
+        datagram_extra& a, datagram_extra b) noexcept
+    {
+      return a = a | b;
+    }
+    constexpr datagram_extra& operator&=(
+        datagram_extra& a, datagram_extra b) noexcept
+    {
+      return a = a & b;
+    }
+    /// @brief True if `set` holds every bit of `bits`.
+    constexpr bool datagram_extra_has(
+        datagram_extra set, datagram_extra bits) noexcept
+    {
+      return (set & bits) == bits;
+    }
 
     /// @brief One datagram to receive.
     struct datagram_receive
@@ -351,7 +406,41 @@ namespace osprim
       ip_endpoint from;
       /// @brief Out: the datagram was larger than `capacity`; the rest is lost
       bool truncated;
+      /// @brief Out: which of the fields below this datagram carried (only
+      /// extras turned on with socket_set_receive_extras() can appear)
+      datagram_extra present;
+      /// @brief Out: the ECN codepoint (as in datagram_send::ecn)
+      uint8_t ecn;
+      /// @brief Out: the local address it arrived on (port 0; `scope_id`
+      /// set for link-local IPv6 only)
+      ip_endpoint local;
+      /// @brief Out: the index of the interface it arrived on
+      uint32_t interface_index;
+      /// @brief Out: when the OS received it, on the awake clock, never
+      /// after the receive call (see socket_set_receive_extras())
+      awake_instant received_at;
     };
+
+    /// @brief Turns the receive extras in `wanted` on and the others off.
+    /// `granted` receives the extras now on. OK if every wanted extra is
+    /// on; UNSUPPORTED if this OS lacks some of them (the others are on
+    /// anyway; native_code is the first refusal). A dual-stack socket turns
+    /// them on for IPv4 and IPv6 traffic.
+    ///
+    /// Timestamps are taken by the OS when the datagram arrives, and
+    /// reported as the awake instant that was that long before the receive
+    /// call (the OS clock is read once per call):
+    /// - Linux, Android: the wall clock, just after the network driver
+    ///   (SO_TIMESTAMPNS). A wall clock step between arrival and receive
+    ///   skews the result; it is clamped to the receive call.
+    /// - Windows: QPC ticks, at the driver boundary (SIO_TIMESTAMPING).
+    ///   Build 20348 or later (Windows 11, Server 2022); UNSUPPORTED on
+    ///   Windows 10. The OS may omit it for some datagrams: check `present`.
+    /// - Apple: mach_absolute_time, when UDP queues the datagram
+    ///   (SO_TIMESTAMP_MONOTONIC).
+    /// @pre Open, DATAGRAM
+    OSPRIM_API status<socket_option_result> socket_set_receive_extras(
+        socket_handle s, datagram_extra wanted, datagram_extra& granted) noexcept;
 
     /// @brief Result of socket_send_datagrams(), about the record that
     /// stopped the batch.
@@ -359,7 +448,7 @@ namespace osprim
     {
       DATAGRAM_SEND_OK,
       DATAGRAM_SEND_WOULD_BLOCK, ///< The send buffer is full: retry when writable
-      DATAGRAM_SEND_WRONG_FAMILY, ///< `to` does not suit the socket's family (nothing sent)
+      DATAGRAM_SEND_WRONG_FAMILY, ///< `to` or `local` does not suit the socket's family
       DATAGRAM_SEND_TOO_LARGE, ///< Larger than the protocol allows (or the path MTU with dont_fragment)
       DATAGRAM_SEND_UNREACHABLE, ///< No route to the destination's network or host
       DATAGRAM_SEND_ACCESS_DENIED, ///< Broadcast without socket_set_broadcast(); firewall rules
@@ -372,8 +461,11 @@ namespace osprim
     /// describes record `sent`, and the ones after it were not tried.
     /// Linux and Android send up to 64 records per system call
     /// (sendmmsg); Windows and Apple make one call per record.
+    /// A record whose `to` does not suit the socket's family, or whose
+    /// `local` is set and of the other IP version than `to`, stops the
+    /// batch with WRONG_FAMILY.
     /// @pre Open, DATAGRAM; each record has at most SOCKET_GATHER_MAX
-    /// buffers, and `to.reserved` is 0
+    /// buffers; `to.reserved` and `local.reserved` are 0; `ecn` <= 3
     OSPRIM_API status<datagram_send_result> socket_send_datagrams(
         socket_handle s, const datagram_send* records, size_t count,
         size_t& sent) noexcept;

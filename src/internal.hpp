@@ -836,6 +836,32 @@ namespace osprim
         }
       }
 
+      /// @brief True if `a` is :: or ::ffff:0.0.0.0 (no address chosen).
+      inline bool ip_is_unspecified(const uint8_t (&a)[16]) noexcept
+      {
+        for (size_t i = 0; i < 16; ++i)
+          if (a[i] != 0 && !(i >= 10 && i < 12 && a[i] == 0xff))
+            return false;
+        return a[10] == a[11] && (a[10] == 0 || a[10] == 0xff);
+      }
+
+      /// @brief Whether a datagram_send suits a socket of family `f`: its
+      /// destination fits, and its local address is unspecified or of the
+      /// same IP version as the destination.
+      inline bool datagram_fits_family(const datagram_send& r, socket_family f) noexcept
+      {
+        return ip_fits_family(r.to, f)
+               && (ip_is_unspecified(r.local.address)
+                   || ip_is_v4_mapped(r.local.address) == ip_is_v4_mapped(r.to.address));
+      }
+
+      /// @brief The awake instant `age_ns` before `now` (a negative age,
+      /// from a clock step, counts as 0).
+      inline awake_instant received_at_from_age(awake_instant now, int64_t age_ns) noexcept
+      {
+        return age_ns <= 0 ? now : now.after(-age_ns);
+      }
+
       /// @brief Starts the socket backend (Windows: WSAStartup).
       status<initialize_result> socket_initialize() noexcept;
       /// @brief Stops the socket backend (Windows: WSACleanup).
@@ -870,8 +896,10 @@ namespace osprim
           socket_handle s, bool on) noexcept;
       status<socket_option_result> platform_socket_set_shared_port(
           socket_handle s, bool on) noexcept;
-      /// @brief Checks each record's family itself (WRONG_FAMILY stops the
-      /// batch at that record).
+      status<socket_option_result> platform_socket_set_receive_extras(
+          socket_handle s, datagram_extra wanted, datagram_extra* granted) noexcept;
+      /// @brief Checks each record with datagram_fits_family() itself
+      /// (WRONG_FAMILY stops the batch at that record).
       status<datagram_send_result> platform_socket_send_datagrams(
           socket_handle s, const datagram_send* records, size_t count,
           size_t* sent) noexcept;

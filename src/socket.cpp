@@ -146,6 +146,15 @@ namespace osprim
     /* DATAGRAMS                 */
     /*****************************/
 
+    status<socket_option_result> socket_set_receive_extras(
+        socket_handle s, datagram_extra wanted, datagram_extra& granted) noexcept
+    {
+      OSPRIM_ASSERT(
+          !is_stream(s), "osprim::socket_set_receive_extras: DATAGRAM sockets only");
+      granted = datagram_extra::DATAGRAM_EXTRA_NONE;
+      return detail::platform_socket_set_receive_extras(s, wanted, &granted);
+    }
+
     status<datagram_send_result> socket_send_datagrams(
         socket_handle s, const datagram_send* records, size_t count,
         size_t& sent) noexcept
@@ -164,8 +173,10 @@ namespace osprim
             records[i].buffers != nullptr || records[i].buffer_count == 0,
             "osprim::socket_send_datagrams: null buffers");
         OSPRIM_ASSERT(
-            records[i].to.reserved == 0,
+            records[i].to.reserved == 0 && records[i].local.reserved == 0,
             "osprim::socket_send_datagrams: reserved must be 0");
+        OSPRIM_ASSERT(
+            records[i].ecn <= 3, "osprim::socket_send_datagrams: ecn above 3");
       }
       sent = 0;
       if (count == 0)
