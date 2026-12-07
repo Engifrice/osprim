@@ -13,6 +13,10 @@
  * - getsockname on a socket that is not bound fails with WSAEINVAL.
  * - dont_fragment: IP_DONTFRAGMENT and IPV6_DONTFRAG (dual-stack sockets
  *   take IPv4-level options for their IPv4 traffic).
+ * - datagrams: one WSASendMsg or WSARecvMsg call per record (Windows has
+ *   no batched call). WSARecvMsg is an extension function, looked up once
+ *   by initialize(); it reports a truncated datagram as WSAEMSGSIZE, with
+ *   the buffer filled.
  *********************************************************************/
 #include "internal.hpp"
 
@@ -23,6 +27,7 @@
 #include "socket_address.hpp"
 
 #include <mstcpip.h>
+#include <mswsock.h>
 
 // Values from the Windows SDK, for older headers (MinGW)
 #ifndef WSA_FLAG_NO_HANDLE_INHERIT
@@ -65,6 +70,59 @@ namespace osprim
       SOCKET as_socket(native_socket_t n) noexcept
       {
         return static_cast<SOCKET>(n);
+      }
+
+      /// @brief WSARecvMsg, an extension function looked up by
+      /// initialize() (null if the lookup failed; the error is kept).
+      LPFN_WSARECVMSG g_recv_msg = nullptr;
+      int g_recv_msg_error       = 0;
+
+      /// @brief Looks up WSARecvMsg through a temporary UDP socket.
+      void load_recv_msg() noexcept
+      {
+        g_recv_msg = nullptr;
+        SOCKET s   = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, 0);
+        if (s == INVALID_SOCKET) // IPv4 disabled
+          s = ::WSASocketW(AF_INET6, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, 0);
+        if (s == INVALID_SOCKET)
+        {
+          g_recv_msg_error = ::WSAGetLastError();
+          return;
+        }
+        GUID id     = WSAID_WSARECVMSG;
+        DWORD bytes = 0;
+        if (::WSAIoctl(
+                s, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof(id), &g_recv_msg,
+                sizeof(g_recv_msg), &bytes, nullptr, nullptr)
+            != 0)
+        {
+          g_recv_msg       = nullptr;
+          g_recv_msg_error = ::WSAGetLastError();
+        }
+        ::closesocket(s);
+      }
+
+      status<datagram_send_result> send_error(int e) noexcept
+      {
+        using R = datagram_send_result;
+        switch (e)
+        {
+        case WSAEWOULDBLOCK:
+          return fail(R::DATAGRAM_SEND_WOULD_BLOCK, e);
+        case WSAEMSGSIZE:
+          return fail(R::DATAGRAM_SEND_TOO_LARGE, e);
+        case WSAENETUNREACH:
+        case WSAEHOSTUNREACH:
+        case WSAENETDOWN:
+        case WSAEHOSTDOWN:
+          return fail(R::DATAGRAM_SEND_UNREACHABLE, e);
+        case WSAEACCES:
+          return fail(R::DATAGRAM_SEND_ACCESS_DENIED, e);
+        case WSAENOBUFS:
+          return fail(R::DATAGRAM_SEND_NO_RESOURCES, e);
+        default:
+          return fail(R::DATAGRAM_SEND_SYSTEM_ERROR, e);
+        }
       }
 
       bool set_int(SOCKET s, int level, int name, int value) noexcept
@@ -163,11 +221,14 @@ namespace osprim
         const int r = ::WSAStartup(MAKEWORD(2, 2), &data);
         if (r != 0)
           return fail(initialize_result::INITIALIZE_SYSTEM_ERROR, r);
+        // Not fatal: receives report the lookup error instead
+        load_recv_msg();
         return {};
       }
 
       void platform_socket_deinitialize() noexcept
       {
+        g_recv_msg = nullptr;
         ::WSACleanup();
       }
 
@@ -317,6 +378,91 @@ namespace osprim
           socket_handle s, bool on) noexcept
       {
         return set_option(s.native, SOL_SOCKET, SO_REUSEADDR, on ? 1 : 0);
+      }
+
+      /*****************************/
+      /* DATAGRAMS                 */
+      /*****************************/
+
+      status<datagram_send_result> platform_socket_send_datagrams(
+          socket_handle s, const datagram_send* records, size_t count,
+          size_t* sent) noexcept
+      {
+        const SOCKET sock = as_socket(s.native);
+        WSABUF pieces[SOCKET_GATHER_MAX];
+        native_address address;
+        for (size_t i = 0; i < count; ++i)
+        {
+          const datagram_send& r = records[i];
+          if (!ip_fits_family(r.to, s.family))
+          {
+            *sent = i;
+            return fail(datagram_send_result::DATAGRAM_SEND_WRONG_FAMILY);
+          }
+          for (uint32_t b = 0; b < r.buffer_count; ++b)
+          {
+            pieces[b].len = r.buffers[b].size;
+            pieces[b].buf =
+                const_cast<char*>(static_cast<const char*>(r.buffers[b].data));
+          }
+          WSAMSG m{};
+          m.name          = &address.base;
+          m.namelen       = endpoint_to_native(r.to, s.family, &address);
+          m.lpBuffers     = pieces;
+          m.dwBufferCount = r.buffer_count;
+          DWORD bytes     = 0;
+          if (::WSASendMsg(sock, &m, 0, &bytes, nullptr, nullptr) != 0)
+          {
+            *sent = i;
+            return send_error(::WSAGetLastError());
+          }
+        }
+        *sent = count;
+        return {};
+      }
+
+      status<datagram_receive_result> platform_socket_receive_datagrams(
+          socket_handle s, datagram_receive* records, size_t count,
+          size_t* received) noexcept
+      {
+        using R = datagram_receive_result;
+        if (g_recv_msg == nullptr)
+          return fail(R::DATAGRAM_RECEIVE_SYSTEM_ERROR, g_recv_msg_error);
+        const SOCKET sock = as_socket(s.native);
+        native_address address;
+        for (size_t i = 0; i < count; ++i)
+        {
+          datagram_receive& r = records[i];
+          WSABUF piece{r.capacity, static_cast<char*>(r.buffer)};
+          WSAMSG m{};
+          m.name          = &address.base;
+          m.namelen       = static_cast<INT>(sizeof(address));
+          m.lpBuffers     = &piece;
+          m.dwBufferCount = 1;
+          DWORD bytes     = 0;
+          if (g_recv_msg(sock, &m, &bytes, nullptr, nullptr) == 0)
+          {
+            r.size      = bytes;
+            r.truncated = (m.dwFlags & MSG_TRUNC) != 0;
+          }
+          else
+          {
+            const int e = ::WSAGetLastError();
+            if (e != WSAEMSGSIZE) // larger than the buffer: filled, rest lost
+            {
+              *received = i;
+              if (i == 0 && e != WSAEWOULDBLOCK)
+                return fail(R::DATAGRAM_RECEIVE_SYSTEM_ERROR, e);
+              return {};
+            }
+            r.size      = r.capacity;
+            r.truncated = true;
+          }
+          if (!endpoint_from_native(address, &r.from))
+            r.from = ip_endpoint{};
+        }
+        *received = count;
+        return {};
       }
     } // namespace detail
   } // namespace v0_1

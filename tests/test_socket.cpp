@@ -16,8 +16,12 @@
 
 #include <string.h>
 
+#include <chrono>
 #include <initializer_list>
+#include <string>
+#include <thread>
 #include <type_traits>
+#include <vector>
 
 #if OSPRIM_OS_WINDOWS
   #include "win32.hpp"
@@ -510,4 +514,271 @@ TEST_CASE("socket: tracking")
     socket_close(h, false);
     CHECK(detail::tracked_count() == 0);
   }
+}
+
+/*****************************/
+/* DATAGRAMS                 */
+/*****************************/
+
+namespace
+{
+  /// @brief A UDP socket bound to `address` (port 0), and its endpoint.
+  struct bound_udp
+  {
+    socket_handle h{};
+    ip_endpoint ep{};
+  };
+
+  bound_udp udp_bind(socket_family family, const ip_endpoint& address)
+  {
+    bound_udp u;
+    REQUIRE(open_socket(DATAGRAM, family, u.h).ok());
+    REQUIRE(socket_bind(u.h, address).ok());
+    REQUIRE(socket_local_endpoint(u.h, u.ep).ok());
+    return u;
+  }
+
+  /// @brief Receives into `records` until `want` datagrams arrived or two
+  /// seconds passed (loopback delivery is not always immediate on Windows).
+  size_t receive_until(socket_handle s, datagram_receive* records, size_t want)
+  {
+    using clock    = std::chrono::steady_clock;
+    const auto end = clock::now() + std::chrono::seconds(2);
+    size_t got     = 0;
+    while (got < want && clock::now() < end)
+    {
+      size_t n     = 0;
+      const auto r = socket_receive_datagrams(s, records + got, want - got, n);
+      REQUIRE(r.ok());
+      got += n;
+      if (n == 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return got;
+  }
+
+  /// @brief One datagram made of a single piece.
+  datagram_send one_piece(const ip_endpoint& to, const socket_buffer& piece)
+  {
+    return datagram_send{to, &piece, 1};
+  }
+} // namespace
+
+TEST_CASE("datagrams: gather, order and sender")
+{
+  session s;
+  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_udp tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+
+  const char header[]        = "hdr:";
+  const char* payloads[3]    = {"zero", "one", "two"};
+  socket_buffer pieces[3][2] = {};
+  datagram_send records[3]   = {};
+  for (size_t i = 0; i < 3; ++i)
+  {
+    pieces[i][0] = {header, 4};
+    pieces[i][1] = {payloads[i], static_cast<uint32_t>(::strlen(payloads[i]))};
+    records[i]   = {rx.ep, pieces[i], 2};
+  }
+  size_t sent  = 0;
+  const auto r = socket_send_datagrams(tx.h, records, 3, sent);
+  REQUIRE(r.ok());
+  CHECK(sent == 3);
+
+  char buffers[3][32]          = {};
+  datagram_receive received[3] = {};
+  for (size_t i = 0; i < 3; ++i)
+    received[i] = {buffers[i], sizeof(buffers[i]), 0, {}, false};
+  REQUIRE(receive_until(rx.h, received, 3) == 3);
+  for (size_t i = 0; i < 3; ++i)
+  {
+    CAPTURE(i);
+    const std::string expected = std::string("hdr:") + payloads[i];
+    CHECK(received[i].size == expected.size());
+    CHECK(std::string(buffers[i], received[i].size) == expected);
+    CHECK_FALSE(received[i].truncated);
+    CHECK(received[i].from == tx.ep);
+  }
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+}
+
+TEST_CASE("datagrams: nothing waiting, and empty batches")
+{
+  session s;
+  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  char buffer[16]    = {};
+  datagram_receive r = {buffer, sizeof(buffer), 0, {}, false};
+  size_t n           = 99;
+  REQUIRE(socket_receive_datagrams(rx.h, &r, 1, n).ok());
+  CHECK(n == 0);
+  n = 99;
+  REQUIRE(socket_receive_datagrams(rx.h, &r, 0, n).ok());
+  CHECK(n == 0);
+  n = 99;
+  REQUIRE(socket_send_datagrams(rx.h, nullptr, 0, n).ok());
+  CHECK(n == 0);
+  socket_close(rx.h, false);
+}
+
+TEST_CASE("datagrams: truncation and empty datagrams")
+{
+  session s;
+  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_udp tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+
+  char big[100];
+  for (size_t i = 0; i < sizeof(big); ++i)
+    big[i] = static_cast<char>(i);
+  const socket_buffer big_piece  = {big, sizeof(big)};
+  const datagram_send records[2] = {
+      one_piece(rx.ep, big_piece), datagram_send{rx.ep, nullptr, 0}};
+  size_t sent = 0;
+  REQUIRE(socket_send_datagrams(tx.h, records, 2, sent).ok());
+  CHECK(sent == 2);
+
+  char small[10]               = {};
+  char other[10]               = {};
+  datagram_receive received[2] = {
+      {small, sizeof(small), 0, {}, false}, {other, sizeof(other), 0, {}, false}};
+  REQUIRE(receive_until(rx.h, received, 2) == 2);
+  CHECK(received[0].truncated);
+  CHECK(received[0].size == sizeof(small));
+  CHECK(::memcmp(small, big, sizeof(small)) == 0);
+  CHECK_FALSE(
+      received[1].truncated); // the empty one: the rest of the big one is gone
+  CHECK(received[1].size == 0);
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+}
+
+TEST_CASE("datagrams: a record of the wrong family stops the batch")
+{
+  session s;
+  const bound_udp rx             = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_udp tx             = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const char byte                = 'x';
+  const socket_buffer piece      = {&byte, 1};
+  const datagram_send records[3] = {
+      one_piece(rx.ep, piece), one_piece(ipv6_loopback(rx.ep.port), piece),
+      one_piece(rx.ep, piece)};
+  size_t sent  = 0;
+  const auto r = socket_send_datagrams(tx.h, records, 3, sent);
+  CHECK(r.result == datagram_send_result::DATAGRAM_SEND_WRONG_FAMILY);
+  CHECK(sent == 1);
+
+  char buffer[4]               = {};
+  datagram_receive received[3] = {
+      {buffer, sizeof(buffer), 0, {}, false},
+      {buffer, sizeof(buffer), 0, {}, false},
+      {buffer, sizeof(buffer), 0, {}, false}};
+  CHECK(receive_until(rx.h, received, 1) == 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  size_t n = 0;
+  REQUIRE(socket_receive_datagrams(rx.h, received, 3, n).ok());
+  CHECK(n == 0); // the third record was not sent
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+}
+
+TEST_CASE("datagrams: too large")
+{
+  session s;
+  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_udp tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  std::vector<char> data(70000, 'x'); // above the 65,507-byte IPv4 maximum
+  const socket_buffer piece  = {data.data(), static_cast<uint32_t>(data.size())};
+  const datagram_send record = one_piece(rx.ep, piece);
+  size_t sent                = 99;
+  const auto r               = socket_send_datagrams(tx.h, &record, 1, sent);
+  CHECK(r.result == datagram_send_result::DATAGRAM_SEND_TOO_LARGE);
+  CHECK(sent == 0);
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+}
+
+TEST_CASE("datagrams: batches larger than a chunk")
+{
+  // More records than one chunk, and more gather pieces than one chunk holds
+  constexpr size_t COUNT = 200;
+  session s;
+  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_udp tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  socket_buffer_sizes granted{};
+  REQUIRE(socket_set_buffer_sizes(rx.h, {0, 4 * 1024 * 1024}, granted).ok());
+
+  std::vector<uint32_t> index(COUNT);
+  std::vector<socket_buffer> pieces(COUNT * 2);
+  std::vector<datagram_send> records(COUNT);
+  const char tag = 't';
+  for (size_t i = 0; i < COUNT; ++i)
+  {
+    index[i]          = static_cast<uint32_t>(i);
+    pieces[i * 2]     = {&tag, 1};
+    pieces[i * 2 + 1] = {&index[i], sizeof(uint32_t)};
+    records[i]        = {rx.ep, &pieces[i * 2], 2};
+  }
+  size_t sent  = 0;
+  const auto r = socket_send_datagrams(tx.h, records.data(), COUNT, sent);
+  REQUIRE(r.ok());
+  CHECK(sent == COUNT);
+
+  std::vector<char> buffers(COUNT * 8);
+  std::vector<datagram_receive> received(COUNT);
+  for (size_t i = 0; i < COUNT; ++i)
+    received[i] = {&buffers[i * 8], 8, 0, {}, false};
+  const size_t got = receive_until(rx.h, received.data(), COUNT);
+  CHECK(got == COUNT);
+  for (size_t i = 0; i < got; ++i)
+  {
+    CAPTURE(i);
+    REQUIRE(received[i].size == 5);
+    CHECK(buffers[i * 8] == 't');
+    uint32_t value = 0;
+    ::memcpy(&value, &buffers[i * 8 + 1], sizeof(value));
+    CHECK(value == i); // loopback keeps the order
+  }
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+}
+
+TEST_CASE("datagrams: dual-stack and IPv6 sockets")
+{
+  session s;
+  const char byte           = 'x';
+  const socket_buffer piece = {&byte, 1};
+  char buffer[4]            = {};
+  datagram_receive received = {buffer, sizeof(buffer), 0, {}, false};
+  size_t sent               = 0;
+
+  // IPv4 traffic between an IPV4_ONLY and a dual-stack socket: the
+  // dual-stack side reports the IPv4 peer IPv4-mapped, like every endpoint
+  socket_handle probe{};
+  if (open_socket(DATAGRAM, DUAL, probe).ok())
+  {
+    socket_close(probe, false);
+    const bound_udp dual = udp_bind(DUAL, ipv4(127, 0, 0, 1));
+    const bound_udp v4   = udp_bind(V4, ipv4(127, 0, 0, 1));
+    datagram_send record = one_piece(dual.ep, piece);
+    REQUIRE(socket_send_datagrams(v4.h, &record, 1, sent).ok());
+    REQUIRE(receive_until(dual.h, &received, 1) == 1);
+    CHECK(received.from == v4.ep);
+    record = one_piece(v4.ep, piece);
+    REQUIRE(socket_send_datagrams(dual.h, &record, 1, sent).ok());
+    REQUIRE(receive_until(v4.h, &received, 1) == 1);
+    CHECK(received.from == dual.ep);
+    socket_close(v4.h, false);
+    socket_close(dual.h, false);
+  }
+
+  if (!ipv6_loopback_available())
+    return;
+  const bound_udp a    = udp_bind(V6, ipv6_loopback());
+  const bound_udp b    = udp_bind(DUAL, ipv6_loopback());
+  datagram_send record = one_piece(b.ep, piece);
+  REQUIRE(socket_send_datagrams(a.h, &record, 1, sent).ok());
+  REQUIRE(receive_until(b.h, &received, 1) == 1);
+  CHECK(received.from == a.ep);
+  socket_close(b.h, false);
+  socket_close(a.h, false);
 }

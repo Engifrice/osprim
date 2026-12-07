@@ -13,6 +13,11 @@
  *   DONT (Linux, Android); IP_DONTFRAG / IPV6_DONTFRAG (Apple). A
  *   dual-stack socket sets both the IPv4 and the IPv6 option, except on
  *   Apple, which refuses IPv4-level options on IPv6 sockets.
+ * - datagrams: sendmmsg and recvmmsg (Linux, Android), sendmsg and
+ *   recvmsg once per record (Apple). The native headers, addresses and
+ *   gather pieces of up to SOCKET_BATCH_CHUNK records live on the stack.
+ *   A send that stops partway is retried from the first unsent record, so
+ *   the error returned is the one of that record.
  *********************************************************************/
 #if !defined(_GNU_SOURCE) && !defined(__APPLE__)
   #define _GNU_SOURCE 1 // recvmmsg, sendmmsg
@@ -32,6 +37,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #if OSPRIM_OS_LINUX || OSPRIM_OS_ANDROID
@@ -116,6 +122,103 @@ namespace osprim
           return fail(R::SOCKET_OPEN_NO_RESOURCES, e);
         default:
           return fail(R::SOCKET_OPEN_SYSTEM_ERROR, e);
+        }
+      }
+
+      /*****************************/
+      /* DATAGRAM BOOKKEEPING      */
+      /*****************************/
+
+      /// @brief Gather pieces converted per chunk: a chunk ends early when
+      /// its records hold more (a single record always fits).
+      constexpr size_t IOV_POOL = 256;
+      static_assert(SOCKET_GATHER_MAX <= IOV_POOL);
+
+#if OSPRIM_OS_APPLE
+      /// @brief One record's native header: Apple sends one at a time.
+      using msghdr_entry = msghdr;
+      msghdr& header_of(msghdr& m) noexcept
+      {
+        return m;
+      }
+#else
+      /// @brief One record's native header, as sendmmsg and recvmmsg take it.
+      using msghdr_entry = mmsghdr;
+      msghdr& header_of(mmsghdr& m) noexcept
+      {
+        return m.msg_hdr;
+      }
+#endif
+
+      /// @brief The native header of one datagram to send.
+      /// @param pieces Room for `r.buffer_count` entries
+      void fill_send(
+          msghdr& m, const datagram_send& r, socket_family f,
+          detail::native_address* address, iovec* pieces) noexcept
+      {
+        m             = msghdr{};
+        m.msg_name    = &address->base;
+        m.msg_namelen = detail::endpoint_to_native(r.to, f, address);
+        for (uint32_t i = 0; i < r.buffer_count; ++i)
+        {
+          pieces[i].iov_base = const_cast<void*>(r.buffers[i].data);
+          pieces[i].iov_len  = r.buffers[i].size;
+        }
+        m.msg_iov    = pieces;
+        m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(r.buffer_count);
+      }
+
+      /// @brief The native header of one datagram to receive.
+      void fill_receive(
+          msghdr& m, const datagram_receive& r, detail::native_address* address,
+          iovec* piece) noexcept
+      {
+        m               = msghdr{};
+        m.msg_name      = &address->base;
+        m.msg_namelen   = static_cast<socklen_t>(sizeof(*address));
+        piece->iov_base = r.buffer;
+        piece->iov_len  = r.capacity;
+        m.msg_iov       = piece;
+        m.msg_iovlen    = 1;
+      }
+
+      /// @brief Fills a record from a received header; `size` is the number
+      /// of bytes copied.
+      void finish_receive(
+          const msghdr& m, const detail::native_address& address, size_t size,
+          datagram_receive* r) noexcept
+      {
+        r->size      = static_cast<uint32_t>(size);
+        r->truncated = (m.msg_flags & MSG_TRUNC) != 0;
+        if (!detail::endpoint_from_native(address, &r->from))
+          r->from = ip_endpoint{};
+      }
+
+      status<datagram_send_result> send_error(int e) noexcept
+      {
+        using R = datagram_send_result;
+        switch (e)
+        {
+        case EAGAIN:
+#if EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK:
+#endif
+          return fail(R::DATAGRAM_SEND_WOULD_BLOCK, e);
+        case EMSGSIZE:
+          return fail(R::DATAGRAM_SEND_TOO_LARGE, e);
+        case ENETUNREACH:
+        case EHOSTUNREACH:
+        case ENETDOWN:
+        case EHOSTDOWN:
+          return fail(R::DATAGRAM_SEND_UNREACHABLE, e);
+        case EACCES:
+        case EPERM: // Linux: refused by a firewall rule
+          return fail(R::DATAGRAM_SEND_ACCESS_DENIED, e);
+        case ENOBUFS:
+        case ENOMEM:
+          return fail(R::DATAGRAM_SEND_NO_RESOURCES, e);
+        default:
+          return fail(R::DATAGRAM_SEND_SYSTEM_ERROR, e);
         }
       }
 
@@ -336,6 +439,138 @@ namespace osprim
 #else
         return set_option(s.native, SOL_SOCKET, SO_REUSEADDR, on ? 1 : 0);
 #endif
+      }
+
+      /*****************************/
+      /* DATAGRAMS                 */
+      /*****************************/
+
+      status<datagram_send_result> platform_socket_send_datagrams(
+          socket_handle s, const datagram_send* records, size_t count,
+          size_t* sent) noexcept
+      {
+        // One chunk of native bookkeeping: about 10 KiB of stack
+        msghdr_entry msgs[SOCKET_BATCH_CHUNK];
+        native_address addresses[SOCKET_BATCH_CHUNK];
+        iovec pieces[IOV_POOL];
+
+        size_t done = 0;
+        while (done < count)
+        {
+          // Convert as many records as fit, stopping before a misfit
+          size_t n    = 0;
+          size_t used = 0;
+          while (done + n < count && n < SOCKET_BATCH_CHUNK)
+          {
+            const datagram_send& r = records[done + n];
+            if (!ip_fits_family(r.to, s.family) || used + r.buffer_count > IOV_POOL)
+              break;
+            fill_send(header_of(msgs[n]), r, s.family, &addresses[n], pieces + used);
+            used += r.buffer_count;
+            ++n;
+          }
+          if (n == 0) // the next record is a misfit (a record always fits the pool)
+          {
+            *sent = done;
+            return fail(datagram_send_result::DATAGRAM_SEND_WRONG_FAMILY);
+          }
+
+          size_t k = 0;
+          while (k < n)
+          {
+#if OSPRIM_OS_APPLE
+            const ssize_t r = ::sendmsg(s.native, &msgs[k], 0);
+#else
+            const int r = ::sendmmsg(
+                s.native, msgs + k, static_cast<unsigned>(n - k), MSG_NOSIGNAL);
+#endif
+            if (r < 0)
+            {
+              const int e = errno;
+              if (e == EINTR)
+                continue;
+              *sent = done + k;
+              return send_error(e);
+            }
+#if OSPRIM_OS_APPLE
+            k += 1;
+#else
+            k += static_cast<size_t>(r);
+#endif
+          }
+          done += n;
+        }
+        *sent = done;
+        return {};
+      }
+
+      status<datagram_receive_result> platform_socket_receive_datagrams(
+          socket_handle s, datagram_receive* records, size_t count,
+          size_t* received) noexcept
+      {
+        msghdr_entry msgs[SOCKET_BATCH_CHUNK];
+        native_address addresses[SOCKET_BATCH_CHUNK];
+        iovec pieces[SOCKET_BATCH_CHUNK];
+
+        size_t done = 0;
+        while (done < count)
+        {
+          const size_t n =
+              count - done < SOCKET_BATCH_CHUNK ? count - done : SOCKET_BATCH_CHUNK;
+          for (size_t i = 0; i < n; ++i)
+            fill_receive(
+                header_of(msgs[i]), records[done + i], &addresses[i], &pieces[i]);
+
+          size_t got = 0;
+          int e      = 0;
+#if OSPRIM_OS_APPLE
+          // One call per record; stop at the first that finds nothing
+          while (got < n)
+          {
+            const ssize_t r = ::recvmsg(s.native, &msgs[got], MSG_DONTWAIT);
+            if (r < 0)
+            {
+              if (errno == EINTR)
+                continue;
+              e = errno;
+              break;
+            }
+            finish_receive(
+                msgs[got], addresses[got], static_cast<size_t>(r),
+                &records[done + got]);
+            ++got;
+          }
+#else
+          for (;;)
+          {
+            const int r = ::recvmmsg(
+                s.native, msgs, static_cast<unsigned>(n), MSG_DONTWAIT, nullptr);
+            if (r >= 0)
+            {
+              got = static_cast<size_t>(r);
+              break;
+            }
+            if (errno != EINTR)
+            {
+              e = errno;
+              break;
+            }
+          }
+          for (size_t i = 0; i < got; ++i)
+            finish_receive(
+                msgs[i].msg_hdr, addresses[i], msgs[i].msg_len, &records[done + i]);
+#endif
+          done += got;
+          if (got < n)
+          {
+            *received = done;
+            if (done == 0 && e != 0 && e != EAGAIN && e != EWOULDBLOCK)
+              return fail(datagram_receive_result::DATAGRAM_RECEIVE_SYSTEM_ERROR, e);
+            return {};
+          }
+        }
+        *received = done;
+        return {};
       }
     } // namespace detail
   } // namespace v0_1

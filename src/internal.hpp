@@ -870,6 +870,18 @@ namespace osprim
           socket_handle s, bool on) noexcept;
       status<socket_option_result> platform_socket_set_shared_port(
           socket_handle s, bool on) noexcept;
+      /// @brief Checks each record's family itself (WRONG_FAMILY stops the
+      /// batch at that record).
+      status<datagram_send_result> platform_socket_send_datagrams(
+          socket_handle s, const datagram_send* records, size_t count,
+          size_t* sent) noexcept;
+      status<datagram_receive_result> platform_socket_receive_datagrams(
+          socket_handle s, datagram_receive* records, size_t count,
+          size_t* received) noexcept;
+
+      /// @brief Records converted per batch of native calls: the native
+      /// bookkeeping lives on the stack, in chunks of this many records.
+      inline constexpr size_t SOCKET_BATCH_CHUNK = 64;
 
       /*****************************/
       /* WAIT                      */

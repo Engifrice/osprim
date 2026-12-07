@@ -1,7 +1,7 @@
 /*****************************************************************/ /**
  * @file   socket.hpp
  * @brief  Sockets: UDP and TCP over IPv4 and IPv6. Opening, binding,
- * endpoints and options.
+ * endpoints, options, batched datagrams.
  *
  * Which function do I need?
  *
@@ -18,6 +18,8 @@
  * | Probe the path MTU                           | socket_set_dont_fragment()              |
  * | Spread a port's traffic over sockets         | socket_set_load_balance_group()         |
  * | Several programs on one UDP port             | socket_set_shared_port()                |
+ * | Send or receive UDP datagrams in batches     | socket_send_datagrams(),                |
+ * |                                              | socket_receive_datagrams()              |
  * | Call a platform API on the socket            | socket_native()                         |
  *
  * Rules:
@@ -311,6 +313,89 @@ namespace osprim
     /// @pre Open, DATAGRAM, before socket_bind()
     OSPRIM_API status<socket_option_result> socket_set_shared_port(
         socket_handle s, bool on) noexcept;
+
+    /*****************************/
+    /* DATAGRAMS                 */
+    /*****************************/
+
+    /// @brief Most buffers one datagram_send may gather.
+    inline constexpr uint32_t SOCKET_GATHER_MAX = 64;
+
+    /// @brief A piece of memory to send.
+    struct socket_buffer
+    {
+      const void* data;
+      uint32_t size;
+    };
+
+    /// @brief One datagram to send: the pieces in `buffers` leave as a
+    /// single packet, in order, without being copied together first.
+    struct datagram_send
+    {
+      ip_endpoint to;
+      /// @brief `buffer_count` pieces (0: an empty datagram)
+      const socket_buffer* buffers;
+      uint32_t buffer_count;
+    };
+
+    /// @brief One datagram to receive.
+    struct datagram_receive
+    {
+      /// @brief In: where the payload goes
+      void* buffer;
+      /// @brief In: size of `buffer`
+      uint32_t capacity;
+      /// @brief Out: bytes written to `buffer`
+      uint32_t size;
+      /// @brief Out: the sender
+      ip_endpoint from;
+      /// @brief Out: the datagram was larger than `capacity`; the rest is lost
+      bool truncated;
+    };
+
+    /// @brief Result of socket_send_datagrams(), about the record that
+    /// stopped the batch.
+    enum class datagram_send_result : uint8_t
+    {
+      DATAGRAM_SEND_OK,
+      DATAGRAM_SEND_WOULD_BLOCK, ///< The send buffer is full: retry when writable
+      DATAGRAM_SEND_WRONG_FAMILY, ///< `to` does not suit the socket's family (nothing sent)
+      DATAGRAM_SEND_TOO_LARGE, ///< Larger than the protocol allows (or the path MTU with dont_fragment)
+      DATAGRAM_SEND_UNREACHABLE, ///< No route to the destination's network or host
+      DATAGRAM_SEND_ACCESS_DENIED, ///< Broadcast without socket_set_broadcast(); firewall rules
+      DATAGRAM_SEND_NO_RESOURCES, ///< The OS ran out of buffers (Linux: the device queue is full)
+      DATAGRAM_SEND_SYSTEM_ERROR, ///< Any other refusal (see native_code)
+    };
+
+    /// @brief Sends `count` datagrams, in order, stopping at the first one
+    /// refused. `sent` receives how many were sent; on failure the status
+    /// describes record `sent`, and the ones after it were not tried.
+    /// Linux and Android send up to 64 records per system call
+    /// (sendmmsg); Windows and Apple make one call per record.
+    /// @pre Open, DATAGRAM; each record has at most SOCKET_GATHER_MAX
+    /// buffers, and `to.reserved` is 0
+    OSPRIM_API status<datagram_send_result> socket_send_datagrams(
+        socket_handle s, const datagram_send* records, size_t count,
+        size_t& sent) noexcept;
+
+    /// @brief Result of socket_receive_datagrams().
+    enum class datagram_receive_result : uint8_t
+    {
+      DATAGRAM_RECEIVE_OK,
+      DATAGRAM_RECEIVE_SYSTEM_ERROR, ///< Any refusal (see native_code)
+    };
+
+    /// @brief Receives up to `count` datagrams that are already waiting,
+    /// without blocking: OK with `received` 0 means none were waiting.
+    /// `received` records were filled, in arrival order; an error is only
+    /// reported when no record was filled (the OS reports it again on the
+    /// next call otherwise). Linux and Android receive up to 64 records
+    /// per system call (recvmmsg); Windows and Apple make one call per
+    /// record.
+    /// @pre Open, DATAGRAM
+    OSPRIM_API status<datagram_receive_result> socket_receive_datagrams(
+        socket_handle s, datagram_receive* records, size_t count,
+        size_t& received) noexcept;
   } // namespace v0_1
 } // namespace osprim
 

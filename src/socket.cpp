@@ -141,5 +141,51 @@ namespace osprim
           !is_stream(s), "osprim::socket_set_shared_port: DATAGRAM sockets only");
       return detail::platform_socket_set_shared_port(s, on);
     }
+
+    /*****************************/
+    /* DATAGRAMS                 */
+    /*****************************/
+
+    status<datagram_send_result> socket_send_datagrams(
+        socket_handle s, const datagram_send* records, size_t count,
+        size_t& sent) noexcept
+    {
+      OSPRIM_ASSERT(
+          !is_stream(s), "osprim::socket_send_datagrams: DATAGRAM sockets only");
+      OSPRIM_ASSERT(
+          records != nullptr || count == 0,
+          "osprim::socket_send_datagrams: null records");
+      for (size_t i = 0; i < count; ++i)
+      {
+        OSPRIM_ASSERT(
+            records[i].buffer_count <= SOCKET_GATHER_MAX,
+            "osprim::socket_send_datagrams: more than SOCKET_GATHER_MAX buffers");
+        OSPRIM_ASSERT(
+            records[i].buffers != nullptr || records[i].buffer_count == 0,
+            "osprim::socket_send_datagrams: null buffers");
+        OSPRIM_ASSERT(
+            records[i].to.reserved == 0,
+            "osprim::socket_send_datagrams: reserved must be 0");
+      }
+      sent = 0;
+      if (count == 0)
+        return {};
+      return detail::platform_socket_send_datagrams(s, records, count, &sent);
+    }
+
+    status<datagram_receive_result> socket_receive_datagrams(
+        socket_handle s, datagram_receive* records, size_t count,
+        size_t& received) noexcept
+    {
+      OSPRIM_ASSERT(
+          !is_stream(s), "osprim::socket_receive_datagrams: DATAGRAM sockets only");
+      OSPRIM_ASSERT(
+          records != nullptr || count == 0,
+          "osprim::socket_receive_datagrams: null records");
+      received = 0;
+      if (count == 0)
+        return {};
+      return detail::platform_socket_receive_datagrams(s, records, count, &received);
+    }
   } // namespace v0_1
 } // namespace osprim
