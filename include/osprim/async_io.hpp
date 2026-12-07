@@ -337,13 +337,14 @@ namespace osprim
       async_io_op_header header;
       /// @brief A connected STREAM socket attached to the queue.
       socket_handle socket;
+      /// @brief Backend storage, owned by the library while in flight.
+      /// Before `buffers`: its alignment then needs no padding.
+      alignas(8) unsigned char native[ASYNC_IO_STREAM_RECEIVE_NATIVE_SIZE];
       /// @brief 1 to SOCKET_GATHER_MAX pieces, filled in order, with room
       /// for at least one byte. The array is read during submission only;
       /// the bytes belong to the kernel until the completion.
       const socket_mutable_buffer* buffers;
       uint32_t count;
-      /// @brief Backend storage, owned by the library while in flight.
-      alignas(8) unsigned char native[ASYNC_IO_STREAM_RECEIVE_NATIVE_SIZE];
     };
 
     /// @brief One datagram to send, as socket_send_datagrams() takes it.

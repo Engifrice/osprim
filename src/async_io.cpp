@@ -31,7 +31,8 @@ namespace osprim
 
     namespace
     {
-      bool is_stream(socket_handle s) noexcept
+      /// @brief Only read by OSPRIM_ASSERT, which may be compiled out.
+      [[maybe_unused]] bool is_stream(socket_handle s) noexcept
       {
         return s.kind == socket_kind::SOCKET_KIND_STREAM;
       }
