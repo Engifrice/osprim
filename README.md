@@ -20,6 +20,8 @@ osprim provides **mechanism, not policy**: the lowest-level building blocks, wit
 | Path              | `osprim/path.hpp`      | Directory handles and operations relative to them: entry information, create, remove, rename, symlink targets, listing, canonical paths, the current directory, backup exclusion |
 | Known directories | `osprim/known_dir.hpp` | Where the platform wants data, state, caches and temporary files; the executable's and resources' directories; overrides                                                         |
 | Dynamic libraries | `osprim/dynlib.hpp`    | Load by path or from the system, symbols, release, the path of the module containing an address                                                                                  |
+| Socket            | `osprim/socket.hpp`    | UDP and TCP over IPv4 and IPv6: open, bind, options, multicast, connect, listen, accept, batched datagrams with extras and segmentation, gather and scatter streams              |
+| Readiness queue   | `osprim/socket_ready.hpp` | Which sockets became readable or writable (epoll, kqueue): batched watch, edge-triggered waits with deadlines, wakes                                                       |
 | Platform          | `osprim/platform.hpp`  | `OSPRIM_OS_*` and `OSPRIM_ARCH_*` macros                                                                                                                                         |
 
 `osprim/osprim.hpp` includes everything.
