@@ -399,6 +399,10 @@ namespace osprim
             *sent = i;
             return fail(datagram_send_result::DATAGRAM_SEND_WRONG_FAMILY);
           }
+          // An empty datagram is sent as one zero-length piece: a message
+          // with no buffer at all is refused
+          static char empty = 0;
+          pieces[0]         = WSABUF{0, &empty};
           for (uint32_t b = 0; b < r.buffer_count; ++b)
           {
             pieces[b].len = r.buffers[b].size;
@@ -409,7 +413,7 @@ namespace osprim
           m.name          = &address.base;
           m.namelen       = endpoint_to_native(r.to, s.family, &address);
           m.lpBuffers     = pieces;
-          m.dwBufferCount = r.buffer_count;
+          m.dwBufferCount = r.buffer_count == 0 ? 1 : r.buffer_count;
           DWORD bytes     = 0;
           if (::WSASendMsg(sock, &m, 0, &bytes, nullptr, nullptr) != 0)
           {

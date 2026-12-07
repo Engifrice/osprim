@@ -633,8 +633,13 @@ TEST_CASE("datagrams: truncation and empty datagrams")
   const socket_buffer big_piece  = {big, sizeof(big)};
   const datagram_send records[2] = {
       one_piece(rx.ep, big_piece), datagram_send{rx.ep, nullptr, 0}};
-  size_t sent = 0;
-  REQUIRE(socket_send_datagrams(tx.h, records, 2, sent).ok());
+  size_t sent  = 0;
+  const auto r = socket_send_datagrams(tx.h, records, 2, sent);
+  if (!r.ok())
+    note(
+        "send refused at record %zu: result %d, native code %d", sent,
+        static_cast<int>(r.result), r.native_code);
+  REQUIRE(r.ok());
   CHECK(sent == 2);
 
   char small[10]               = {};

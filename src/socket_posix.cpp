@@ -150,22 +150,31 @@ namespace osprim
       }
 #endif
 
+      /// @brief Gather pieces one record takes: an empty datagram is sent
+      /// as one zero-length piece (Apple refuses a message with none).
+      size_t pieces_of(const datagram_send& r) noexcept
+      {
+        return r.buffer_count == 0 ? 1 : r.buffer_count;
+      }
+
       /// @brief The native header of one datagram to send.
-      /// @param pieces Room for `r.buffer_count` entries
+      /// @param pieces Room for pieces_of(r) entries
       void fill_send(
           msghdr& m, const datagram_send& r, socket_family f,
           detail::native_address* address, iovec* pieces) noexcept
       {
-        m             = msghdr{};
-        m.msg_name    = &address->base;
-        m.msg_namelen = detail::endpoint_to_native(r.to, f, address);
+        static char empty = 0;
+        m                 = msghdr{};
+        m.msg_name        = &address->base;
+        m.msg_namelen     = detail::endpoint_to_native(r.to, f, address);
+        pieces[0]         = iovec{&empty, 0};
         for (uint32_t i = 0; i < r.buffer_count; ++i)
         {
           pieces[i].iov_base = const_cast<void*>(r.buffers[i].data);
           pieces[i].iov_len  = r.buffers[i].size;
         }
         m.msg_iov    = pieces;
-        m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(r.buffer_count);
+        m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(pieces_of(r));
       }
 
       /// @brief The native header of one datagram to receive.
@@ -463,10 +472,10 @@ namespace osprim
           while (done + n < count && n < SOCKET_BATCH_CHUNK)
           {
             const datagram_send& r = records[done + n];
-            if (!ip_fits_family(r.to, s.family) || used + r.buffer_count > IOV_POOL)
+            if (!ip_fits_family(r.to, s.family) || used + pieces_of(r) > IOV_POOL)
               break;
             fill_send(header_of(msgs[n]), r, s.family, &addresses[n], pieces + used);
-            used += r.buffer_count;
+            used += pieces_of(r);
             ++n;
           }
           if (n == 0) // the next record is a misfit (a record always fits the pool)
