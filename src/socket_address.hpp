@@ -62,6 +62,27 @@ namespace osprim
         return static_cast<socklen_t>(sizeof(sockaddr_in6));
       }
 
+      /// @brief The MCAST_JOIN_GROUP / MCAST_LEAVE_GROUP request for `group`
+      /// on interface `interface_index`. IPv4 groups use the IPv4-level
+      /// option, also on dual-stack sockets (the IPv6-level one only takes
+      /// IPv6 groups). @return The option level
+      inline int multicast_request(
+          const ip_endpoint& group, uint32_t interface_index,
+          group_req* out) noexcept
+      {
+        ::memset(out, 0, sizeof(*out));
+        out->gr_interface = interface_index;
+        const bool v4     = ip_is_v4_mapped(group.address);
+        native_address a;
+        const socklen_t size = endpoint_to_native(
+            group,
+            v4 ? socket_family::SOCKET_FAMILY_IPV4_ONLY
+               : socket_family::SOCKET_FAMILY_IPV6_ONLY,
+            &a);
+        ::memcpy(&out->gr_group, &a, static_cast<size_t>(size));
+        return v4 ? IPPROTO_IP : IPPROTO_IPV6;
+      }
+
       /// @brief True if `s` is a dual-stack socket bound to an IPv4 address:
       /// it only carries IPv4 traffic, and Windows refuses IPv6-level
       /// options on it.

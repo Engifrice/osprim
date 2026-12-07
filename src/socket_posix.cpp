@@ -88,6 +88,9 @@
   #ifndef IP_DONTFRAG
     #define IP_DONTFRAG 28
   #endif
+  #ifndef IP_MULTICAST_IFINDEX
+    #define IP_MULTICAST_IFINDEX 66
+  #endif
   // sys/socket.h (outside the strict POSIX names)
   #ifndef SO_TIMESTAMP_MONOTONIC
     #define SO_TIMESTAMP_MONOTONIC 0x0800
@@ -687,6 +690,95 @@ namespace osprim
         return set_option(s.native, SOL_SOCKET, SO_REUSEPORT, on ? 1 : 0);
 #else
         return set_option(s.native, SOL_SOCKET, SO_REUSEADDR, on ? 1 : 0);
+#endif
+      }
+
+      /*****************************/
+      /* MULTICAST                 */
+      /*****************************/
+
+      status<socket_multicast_result> platform_socket_multicast_membership(
+          socket_handle s, const ip_endpoint& group, uint32_t interface_index,
+          bool join) noexcept
+      {
+        using R = socket_multicast_result;
+        group_req request;
+        const int level = multicast_request(group, interface_index, &request);
+        if (::setsockopt(
+                s.native, level, join ? MCAST_JOIN_GROUP : MCAST_LEAVE_GROUP,
+                &request, sizeof(request))
+            == 0)
+          return {};
+        const int e = errno;
+        switch (e)
+        {
+        case ENODEV:
+        case ENXIO:
+          return fail(R::SOCKET_MULTICAST_NO_INTERFACE, e);
+        case EADDRNOTAVAIL: // join: no interface reaches the group; leave: not joined
+          return fail(
+              join ? R::SOCKET_MULTICAST_NO_INTERFACE
+                   : R::SOCKET_MULTICAST_SYSTEM_ERROR,
+              e);
+        case ENOBUFS:
+        case ENOMEM:
+        case ETOOMANYREFS: // Apple: the per-socket group limit
+          return fail(R::SOCKET_MULTICAST_NO_RESOURCES, e);
+        default:
+          return fail(R::SOCKET_MULTICAST_SYSTEM_ERROR, e);
+        }
+      }
+
+      status<socket_option_result> platform_socket_set_multicast_interface(
+          socket_handle s, uint32_t interface_index) noexcept
+      {
+        if (s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY)
+        {
+          const unsigned int index = interface_index;
+          if (::setsockopt(
+                  s.native, IPPROTO_IPV6, IPV6_MULTICAST_IF, &index, sizeof(index))
+              != 0)
+            return fail(socket_option_result::SOCKET_OPTION_SYSTEM_ERROR, errno);
+        }
+        if (!ipv4_level(s.family))
+          return {};
+#if OSPRIM_OS_APPLE
+        return set_option(
+            s.native, IPPROTO_IP, IP_MULTICAST_IFINDEX,
+            static_cast<int>(interface_index));
+#else
+        ip_mreqn request{};
+        request.imr_ifindex = static_cast<int>(interface_index);
+        if (::setsockopt(
+                s.native, IPPROTO_IP, IP_MULTICAST_IF, &request, sizeof(request))
+            == 0)
+          return {};
+        return fail(socket_option_result::SOCKET_OPTION_SYSTEM_ERROR, errno);
+#endif
+      }
+
+      status<socket_option_result> platform_socket_set_multicast_hops(
+          socket_handle s, uint8_t hops) noexcept
+      {
+        if (s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY)
+        {
+          const auto r =
+              set_option(s.native, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, hops);
+          if (!r.ok())
+            return r;
+        }
+        if (!ipv4_level(s.family))
+          return {};
+#if OSPRIM_OS_APPLE
+        // The BSDs take one byte for this option
+        const unsigned char value = hops;
+        if (::setsockopt(
+                s.native, IPPROTO_IP, IP_MULTICAST_TTL, &value, sizeof(value))
+            == 0)
+          return {};
+        return fail(socket_option_result::SOCKET_OPTION_SYSTEM_ERROR, errno);
+#else
+        return set_option(s.native, IPPROTO_IP, IP_MULTICAST_TTL, hops);
 #endif
       }
 

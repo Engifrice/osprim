@@ -845,6 +845,15 @@ namespace osprim
         return a[10] == a[11] && (a[10] == 0 || a[10] == 0xff);
       }
 
+      /// @brief Whether `a` is a multicast address (224.0.0.0/4 IPv4-mapped,
+      /// or ff00::/8).
+      inline bool ip_is_multicast(const uint8_t (&a)[16]) noexcept
+      {
+        if (ip_is_v4_mapped(a))
+          return (a[12] & 0xf0) == 0xe0;
+        return a[0] == 0xff;
+      }
+
       /// @brief Whether a datagram_send suits a socket of family `f`: its
       /// destination fits, and its local address is unspecified or of the
       /// same IP version as the destination.
@@ -899,6 +908,14 @@ namespace osprim
           socket_handle s, bool on) noexcept;
       status<socket_option_result> platform_socket_set_shared_port(
           socket_handle s, bool on) noexcept;
+      /// @pre `group` is a multicast address that fits the socket's family
+      status<socket_multicast_result> platform_socket_multicast_membership(
+          socket_handle s, const ip_endpoint& group, uint32_t interface_index,
+          bool join) noexcept;
+      status<socket_option_result> platform_socket_set_multicast_interface(
+          socket_handle s, uint32_t interface_index) noexcept;
+      status<socket_option_result> platform_socket_set_multicast_hops(
+          socket_handle s, uint8_t hops) noexcept;
       status<socket_option_result> platform_socket_set_receive_extras(
           socket_handle s, datagram_extra wanted, datagram_extra* granted) noexcept;
       status<socket_option_result> platform_socket_segmentation_support(

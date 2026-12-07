@@ -1,7 +1,7 @@
 /*****************************************************************/ /**
  * @file   socket.hpp
  * @brief  Sockets: UDP and TCP over IPv4 and IPv6. Opening, binding,
- * endpoints, options, batched datagrams.
+ * endpoints, options, multicast, batched datagrams.
  *
  * Which function do I need?
  *
@@ -18,6 +18,10 @@
  * | Probe the path MTU                           | socket_set_dont_fragment()              |
  * | Spread a port's traffic over sockets         | socket_set_load_balance_group()         |
  * | Several programs on one UDP port             | socket_set_shared_port()                |
+ * | Receive a multicast group                    | socket_multicast_join(),                |
+ * |                                              | socket_multicast_leave()                |
+ * | Choose how multicast packets leave           | socket_set_multicast_interface(),       |
+ * |                                              | socket_set_multicast_hops()             |
  * | Send or receive UDP datagrams in batches     | socket_send_datagrams(),                |
  * |                                              | socket_receive_datagrams()              |
  * | Arrival address, ECN, receive timestamps     | socket_set_receive_extras()             |
@@ -318,6 +322,60 @@ namespace osprim
     /// @pre Open, DATAGRAM, before socket_bind()
     OSPRIM_API status<socket_option_result> socket_set_shared_port(
         socket_handle s, bool on) noexcept;
+
+    /*****************************/
+    /* MULTICAST                 */
+    /*****************************/
+
+    /// @brief Result of socket_multicast_join() and socket_multicast_leave().
+    enum class socket_multicast_result : uint8_t
+    {
+      SOCKET_MULTICAST_OK,
+      SOCKET_MULTICAST_WRONG_FAMILY, ///< Not a multicast address, or an IP version the socket's family excludes
+      SOCKET_MULTICAST_NO_INTERFACE, ///< Join: no such interface, or none can reach the group
+      SOCKET_MULTICAST_NO_RESOURCES, ///< Join: the OS limit on groups per socket (Linux: 20 IPv4 groups by default)
+      SOCKET_MULTICAST_SYSTEM_ERROR, ///< Any other refusal, including joining a group twice or leaving one not joined (see native_code)
+    };
+
+    /// @brief Starts receiving the packets sent to multicast group `group`
+    /// on interface `interface_index` (0: the OS picks one, the interface
+    /// of its default route). The packets arrive on this socket if it is
+    /// bound to the group's port (bind the unspecified address, or several
+    /// programs with socket_set_shared_port()). Groups are 224.0.0.0/4 and
+    /// ff00::/8 (IPv4 groups on a dual-stack socket: not verified on
+    /// Windows and Apple, use an IPV4_ONLY socket there).
+    /// Mobile platforms: iOS needs Apple's multicast entitlement; Android
+    /// receives Wi-Fi multicast only while the app holds a
+    /// WifiManager.MulticastLock (Java).
+    /// @pre Open, DATAGRAM; only `group.address` is used: its port,
+    /// reserved and scope_id are 0
+    OSPRIM_API status<socket_multicast_result> socket_multicast_join(
+        socket_handle s, const ip_endpoint& group,
+        uint32_t interface_index) noexcept;
+
+    /// @brief Stops receiving a group joined with socket_multicast_join()
+    /// (same group and interface). Closing the socket leaves every group.
+    /// @pre Open, DATAGRAM; `group` as for socket_multicast_join()
+    OSPRIM_API status<socket_multicast_result> socket_multicast_leave(
+        socket_handle s, const ip_endpoint& group,
+        uint32_t interface_index) noexcept;
+
+    /// @brief The interface multicast packets are sent on (0: the OS picks
+    /// it from its routes, the default). Unicast traffic is unaffected.
+    /// Both IPv4 and IPv6 traffic of a dual-stack socket are set, except on
+    /// Apple, which refuses IPv4-level options on IPv6 sockets: there a
+    /// dual-stack socket only sets its IPv6 traffic.
+    /// @pre Open, DATAGRAM
+    OSPRIM_API status<socket_option_result> socket_set_multicast_interface(
+        socket_handle s, uint32_t interface_index) noexcept;
+
+    /// @brief How many routers multicast packets may cross (IPv4 TTL, IPv6
+    /// hop limit). 1, the default, keeps them on the local network; 0
+    /// keeps them on this machine. Dual-stack sockets as for
+    /// socket_set_multicast_interface().
+    /// @pre Open, DATAGRAM
+    OSPRIM_API status<socket_option_result> socket_set_multicast_hops(
+        socket_handle s, uint8_t hops) noexcept;
 
     /*****************************/
     /* DATAGRAMS                 */

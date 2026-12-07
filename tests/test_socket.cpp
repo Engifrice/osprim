@@ -1213,3 +1213,175 @@ TEST_CASE("datagram segmentation: merged receive")
   socket_close(tx.h, false);
   socket_close(rx.h, false);
 }
+
+/*****************************/
+/* MULTICAST                 */
+/*****************************/
+
+namespace
+{
+  /// @brief ff15::77 (site-local scope, transient): an IPv6 group.
+  ip_endpoint ipv6_group()
+  {
+    ip_endpoint e{};
+    e.address[0]  = 0xff;
+    e.address[1]  = 0x15;
+    e.address[15] = 0x77;
+    return e;
+  }
+
+  /// @brief Joins `group` on the default interface, sends one datagram to
+  /// it from the same socket and waits for it to come back.
+  /// @return The join's status; `*received` tells whether it came back
+  status<socket_multicast_result> multicast_round_trip(
+      socket_family family, const ip_endpoint& any, const ip_endpoint& group,
+      bool* received)
+  {
+    *received         = false;
+    const bound_udp u = udp_bind(family, any);
+    const auto j      = socket_multicast_join(u.h, group, 0);
+    if (j.ok())
+    {
+      CHECK(socket_set_multicast_hops(u.h, 1).ok());
+      const char byte           = 'm';
+      const socket_buffer piece = {&byte, 1};
+      ip_endpoint to            = group;
+      to.port                   = u.ep.port;
+      const datagram_send r     = one_piece(to, piece);
+      size_t sent               = 0;
+      const auto st             = socket_send_datagrams(u.h, &r, 1, sent);
+      if (st.ok())
+      {
+        char buffer[4]        = {};
+        datagram_receive back = {buffer, sizeof(buffer), 0, {}, false};
+        *received =
+            receive_until(u.h, &back, 1) == 1 && back.size == 1 && buffer[0] == 'm';
+      }
+      else
+        note(
+            "multicast send refused: result %d, native code %d",
+            static_cast<int>(st.result), st.native_code);
+      CHECK(socket_multicast_leave(u.h, group, 0).ok());
+    }
+    socket_close(u.h, false);
+    return j;
+  }
+} // namespace
+
+TEST_CASE("multicast: addresses that are not groups, or of the wrong family")
+{
+  session s;
+  const bound_udp u = udp_bind(V4, ipv4(0, 0, 0, 0));
+  CHECK(
+      socket_multicast_join(u.h, ipv4(127, 0, 0, 1), 0).result
+      == socket_multicast_result::SOCKET_MULTICAST_WRONG_FAMILY);
+  CHECK(
+      socket_multicast_join(u.h, ipv6_group(), 0).result
+      == socket_multicast_result::SOCKET_MULTICAST_WRONG_FAMILY);
+  socket_close(u.h, false);
+
+  socket_handle h{};
+  if (open_socket(DATAGRAM, V6, h).ok())
+  {
+    CHECK(
+        socket_multicast_join(h, ipv4(239, 255, 77, 1), 0).result
+        == socket_multicast_result::SOCKET_MULTICAST_WRONG_FAMILY);
+    CHECK(
+        socket_multicast_join(h, ipv6_loopback(), 0).result
+        == socket_multicast_result::SOCKET_MULTICAST_WRONG_FAMILY);
+    socket_close(h, false);
+  }
+}
+
+TEST_CASE("multicast: interface and hops")
+{
+  session s;
+  for (const socket_family family : {DUAL, V6, V4})
+  {
+    CAPTURE(static_cast<int>(family));
+    socket_handle h{};
+    if (!open_socket(DATAGRAM, family, h).ok())
+      continue; // IPv6 unsupported: reported by the open test
+    CHECK(socket_set_multicast_interface(h, 0).ok());
+    REQUIRE(socket_set_multicast_hops(h, 3).ok());
+    if (family == V4)
+      CHECK(raw_option(h, IPPROTO_IP, IP_MULTICAST_TTL) == 3);
+    else
+      CHECK(raw_option(h, IPPROTO_IPV6, IPV6_MULTICAST_HOPS) == 3);
+    CHECK(socket_set_multicast_hops(h, 0).ok());
+    CHECK(socket_set_multicast_hops(h, 255).ok());
+    socket_close(h, false);
+  }
+}
+
+TEST_CASE("multicast: join, receive, leave")
+{
+  session s;
+  const ip_endpoint group = ipv4(239, 255, 77, 2);
+  bool received           = false;
+  const auto j = multicast_round_trip(V4, ipv4(0, 0, 0, 0), group, &received);
+#if OSPRIM_OS_LINUX
+  REQUIRE(j.ok());
+  CHECK(received);
+#else
+  if (!j.ok() || !received)
+    note(
+        "IPv4 multicast on the default interface: join result %d, native code %d, "
+        "received %d",
+        static_cast<int>(j.result), j.native_code, received ? 1 : 0);
+#endif
+
+  // Joining twice and leaving a group not joined are refused
+  const bound_udp u = udp_bind(V4, ipv4(0, 0, 0, 0));
+  if (socket_multicast_join(u.h, group, 0).ok())
+  {
+    const auto twice = socket_multicast_join(u.h, group, 0);
+    CHECK(twice.result == socket_multicast_result::SOCKET_MULTICAST_SYSTEM_ERROR);
+    CHECK(socket_multicast_leave(u.h, group, 0).ok());
+    const auto again = socket_multicast_leave(u.h, group, 0);
+    CHECK(again.result == socket_multicast_result::SOCKET_MULTICAST_SYSTEM_ERROR);
+  }
+
+  // An interface index no machine has
+  const auto none = socket_multicast_join(u.h, group, 0x7fffffff);
+#if OSPRIM_OS_LINUX
+  CHECK(none.result == socket_multicast_result::SOCKET_MULTICAST_NO_INTERFACE);
+#else
+  note(
+      "join on a missing interface: result %d, native code %d",
+      static_cast<int>(none.result), none.native_code);
+  CHECK_FALSE(none.ok());
+#endif
+  socket_close(u.h, false);
+}
+
+TEST_CASE("multicast: dual-stack and IPv6 sockets")
+{
+  session s;
+  socket_handle probe{};
+  if (!open_socket(DATAGRAM, DUAL, probe).ok())
+    return; // IPv6 unsupported: reported by the open test
+  socket_close(probe, false);
+
+  // An IPv4 group on a dual-stack socket
+  bool received = false;
+  const auto j =
+      multicast_round_trip(DUAL, ipv6_any(), ipv4(239, 255, 77, 3), &received);
+#if OSPRIM_OS_LINUX
+  REQUIRE(j.ok());
+  CHECK(received);
+#else
+  note(
+      "IPv4 group on a dual-stack socket: join result %d, native code %d, "
+      "received %d",
+      static_cast<int>(j.result), j.native_code, received ? 1 : 0);
+#endif
+
+  // An IPv6 group (CI machines may have no IPv6 route: only noted)
+  const auto j6 = multicast_round_trip(V6, ipv6_any(), ipv6_group(), &received);
+  if (!j6.ok() || !received)
+    note(
+        "IPv6 multicast on the default interface: join result %d, native code %d, "
+        "received %d",
+        static_cast<int>(j6.result), j6.native_code, received ? 1 : 0);
+}

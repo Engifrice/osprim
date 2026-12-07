@@ -21,6 +21,9 @@
  *   SIO_TIMESTAMPING (build 20348+: the SO_TIMESTAMP control message holds
  *   QPC ticks). Sends set the source with IP_PKTINFO / IPV6_PKTINFO and
  *   the ECN bits with IP_ECN / IPV6_ECN control messages.
+ * - multicast: MCAST_JOIN_GROUP / MCAST_LEAVE_GROUP; IP_MULTICAST_IF takes
+ *   an interface index in network byte order (an address in 0.0.0.0/8 is
+ *   read as an index).
  * - segmentation (USO): UDP_SEND_MSG_SIZE control message per send.
  *   Merged receive (URO): UDP_RECV_MAX_COALESCED_SIZE turns it on, and the
  *   UDP_COALESCED_INFO control message gives the segment size. Both
@@ -586,6 +589,89 @@ namespace osprim
           socket_handle s, bool on) noexcept
       {
         return set_option(s.native, SOL_SOCKET, SO_REUSEADDR, on ? 1 : 0);
+      }
+
+      /*****************************/
+      /* MULTICAST                 */
+      /*****************************/
+
+      status<socket_multicast_result> platform_socket_multicast_membership(
+          socket_handle s, const ip_endpoint& group, uint32_t interface_index,
+          bool join) noexcept
+      {
+        using R = socket_multicast_result;
+        group_req request;
+        const int level = multicast_request(group, interface_index, &request);
+        if (::setsockopt(
+                as_socket(s.native), level,
+                join ? MCAST_JOIN_GROUP : MCAST_LEAVE_GROUP,
+                reinterpret_cast<const char*>(&request), sizeof(request))
+            == 0)
+          return {};
+        const int e = ::WSAGetLastError();
+        switch (e)
+        {
+        case WSAEADDRNOTAVAIL: // join: no such interface, or none reaches the group; leave: not joined
+          return fail(
+              join ? R::SOCKET_MULTICAST_NO_INTERFACE
+                   : R::SOCKET_MULTICAST_SYSTEM_ERROR,
+              e);
+        case WSAENOBUFS:
+          return fail(R::SOCKET_MULTICAST_NO_RESOURCES, e);
+        default:
+          return fail(R::SOCKET_MULTICAST_SYSTEM_ERROR, e);
+        }
+      }
+
+      /// @brief Which IP levels the multicast options are set at: a
+      /// dual-stack socket bound to an IPv4 address refuses IPv6-level
+      /// options (it only carries IPv4 traffic).
+      struct multicast_levels
+      {
+        bool v4;
+        bool v6;
+      };
+      multicast_levels multicast_levels_of(socket_handle s) noexcept
+      {
+        const bool v4_bound = dual_bound_to_ipv4(s);
+        return {
+            s.family != socket_family::SOCKET_FAMILY_IPV6_ONLY,
+            s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY && !v4_bound};
+      }
+
+      status<socket_option_result> platform_socket_set_multicast_interface(
+          socket_handle s, uint32_t interface_index) noexcept
+      {
+        const multicast_levels l = multicast_levels_of(s);
+        if (l.v6)
+        {
+          const auto r = set_option(
+              s.native, IPPROTO_IPV6, IPV6_MULTICAST_IF,
+              static_cast<int>(interface_index));
+          if (!r.ok())
+            return r;
+        }
+        if (l.v4)
+          return set_option(
+              s.native, IPPROTO_IP, IP_MULTICAST_IF,
+              static_cast<int>(::htonl(interface_index)));
+        return {};
+      }
+
+      status<socket_option_result> platform_socket_set_multicast_hops(
+          socket_handle s, uint8_t hops) noexcept
+      {
+        const multicast_levels l = multicast_levels_of(s);
+        if (l.v6)
+        {
+          const auto r =
+              set_option(s.native, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, hops);
+          if (!r.ok())
+            return r;
+        }
+        if (l.v4)
+          return set_option(s.native, IPPROTO_IP, IP_MULTICAST_TTL, hops);
+        return {};
       }
 
       /*****************************/

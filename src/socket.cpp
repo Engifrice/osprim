@@ -143,6 +143,62 @@ namespace osprim
     }
 
     /*****************************/
+    /* MULTICAST                 */
+    /*****************************/
+
+    namespace
+    {
+      status<socket_multicast_result> multicast_membership(
+          socket_handle s, const ip_endpoint& group, uint32_t interface_index,
+          bool join) noexcept
+      {
+        OSPRIM_ASSERT(
+            !is_stream(s),
+            "osprim::socket_multicast_join/leave: DATAGRAM sockets only");
+        OSPRIM_ASSERT(
+            group.port == 0 && group.reserved == 0 && group.scope_id == 0,
+            "osprim::socket_multicast_join/leave: only the group's address is used "
+            "(port, reserved and scope_id must be 0)");
+        if (!detail::ip_is_multicast(group.address)
+            || !detail::ip_fits_family(group, s.family))
+          return {
+              socket_multicast_result::SOCKET_MULTICAST_WRONG_FAMILY,
+              native_error_kind::NATIVE_ERROR_NONE, 0};
+        return detail::platform_socket_multicast_membership(
+            s, group, interface_index, join);
+      }
+    } // namespace
+
+    status<socket_multicast_result> socket_multicast_join(
+        socket_handle s, const ip_endpoint& group, uint32_t interface_index) noexcept
+    {
+      return multicast_membership(s, group, interface_index, true);
+    }
+
+    status<socket_multicast_result> socket_multicast_leave(
+        socket_handle s, const ip_endpoint& group, uint32_t interface_index) noexcept
+    {
+      return multicast_membership(s, group, interface_index, false);
+    }
+
+    status<socket_option_result> socket_set_multicast_interface(
+        socket_handle s, uint32_t interface_index) noexcept
+    {
+      OSPRIM_ASSERT(
+          !is_stream(s),
+          "osprim::socket_set_multicast_interface: DATAGRAM sockets only");
+      return detail::platform_socket_set_multicast_interface(s, interface_index);
+    }
+
+    status<socket_option_result> socket_set_multicast_hops(
+        socket_handle s, uint8_t hops) noexcept
+    {
+      OSPRIM_ASSERT(
+          !is_stream(s), "osprim::socket_set_multicast_hops: DATAGRAM sockets only");
+      return detail::platform_socket_set_multicast_hops(s, hops);
+    }
+
+    /*****************************/
     /* DATAGRAMS                 */
     /*****************************/
 
