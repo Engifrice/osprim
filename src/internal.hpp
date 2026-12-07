@@ -775,13 +775,66 @@ namespace osprim
             - offsetof(async_io_op_header, native));
       }
 
+      /// @brief The operation struct `T` an operation header starts.
+      /// @pre `op.kind` names `T`
+      template<class T>
+      T& async_io_op_as(async_io_op_header& op) noexcept
+      {
+        static_assert(offsetof(T, header) == 0);
+        return *reinterpret_cast<T*>(&op);
+      }
+
       /// @brief The file operation an operation header starts.
       /// @pre `op.kind` is ASYNC_IO_OP_READ or ASYNC_IO_OP_WRITE
       inline async_io_file_op& async_io_file_op_of(async_io_op_header& op) noexcept
       {
-        static_assert(offsetof(async_io_file_op, header) == 0);
-        return *reinterpret_cast<async_io_file_op*>(&op);
+        return async_io_op_as<async_io_file_op>(op);
       }
+
+      /// @brief Whether `kind` is a socket operation.
+      inline bool async_io_is_socket_kind(async_io_op_kind kind) noexcept
+      {
+        return kind != async_io_op_kind::ASYNC_IO_OP_READ
+               && kind != async_io_op_kind::ASYNC_IO_OP_WRITE;
+      }
+
+      /// @brief The socket of a socket operation (the listener of an
+      /// accept): every socket struct holds it right after its header.
+      /// @pre async_io_is_socket_kind(op.kind)
+      inline socket_handle async_io_socket_of(async_io_op_header& op) noexcept
+      {
+        static_assert(
+            offsetof(async_io_stream_send_op, socket)
+                == offsetof(async_io_stream_receive_op, socket)
+            && offsetof(async_io_stream_send_op, socket)
+                   == offsetof(async_io_datagram_send_op, socket)
+            && offsetof(async_io_stream_send_op, socket)
+                   == offsetof(async_io_datagram_receive_op, socket)
+            && offsetof(async_io_stream_send_op, socket)
+                   == offsetof(async_io_connect_op, socket)
+            && offsetof(async_io_stream_send_op, socket)
+                   == offsetof(async_io_accept_op, listener));
+        return async_io_op_as<async_io_stream_send_op>(op).socket;
+      }
+
+      /// @brief Bytes at the start of an accept's native area holding the
+      /// location of its submission (for tracking the accepted socket);
+      /// the backends use the rest. MSVC's source_location holds the
+      /// line, column and two pointers; libstdc++ and libc++ one pointer.
+      inline constexpr size_t ASYNC_IO_ACCEPT_LOC_SIZE = 24;
+      static_assert(sizeof(std::source_location) <= ASYNC_IO_ACCEPT_LOC_SIZE);
+      static_assert(alignof(std::source_location) <= 8);
+
+      /// @brief Where an accept's submission location is kept.
+      inline std::source_location* async_io_accept_loc(
+          async_io_accept_op& op) noexcept
+      {
+        return std::launder(reinterpret_cast<std::source_location*>(op.native));
+      }
+
+      /// @brief The result of an operation osprim refuses before any system
+      /// call (WRONG_FAMILY), else ASYNC_IO_OK.
+      inline async_io_result async_io_rejection(async_io_op_header& op) noexcept;
 
 #if OSPRIM_OS_WINDOWS || OSPRIM_OS_LINUX
       // Implemented by the platform source (async_io_windows.cpp,
@@ -797,6 +850,8 @@ namespace osprim
       uint32_t platform_async_io_in_flight(async_io_queue& q) noexcept;
       status<async_io_attach_result> platform_async_io_attach(
           async_io_queue& q, native_file_t file) noexcept;
+      status<async_io_attach_result> platform_async_io_attach_socket(
+          async_io_queue& q, socket_handle socket) noexcept;
       status<async_io_submit_result> platform_async_io_submit(
           async_io_queue& q, async_io_op_header* const* ops, size_t count,
           size_t* submitted) noexcept;
@@ -898,6 +953,31 @@ namespace osprim
                && (ip_is_unspecified(r.local.address)
                    || ip_is_v4_mapped(r.local.address)
                           == ip_is_v4_mapped(r.to.address));
+      }
+
+      /// @brief Index of the tracking words of a socket: the async I/O
+      /// queue it is attached to (0: none), its queued operations in
+      /// flight, its stream sends and stream receives in flight.
+      inline constexpr size_t SOCKET_META_QUEUE           = 0;
+      inline constexpr size_t SOCKET_META_IN_FLIGHT       = 1;
+      inline constexpr size_t SOCKET_META_STREAM_SENDS    = 2;
+      inline constexpr size_t SOCKET_META_STREAM_RECEIVES = 3;
+
+      inline async_io_result async_io_rejection(async_io_op_header& op) noexcept
+      {
+        if (op.kind == async_io_op_kind::ASYNC_IO_OP_SEND_DATAGRAM)
+        {
+          auto& d = async_io_op_as<async_io_datagram_send_op>(op);
+          if (!datagram_fits_family(d.datagram, d.socket.family))
+            return async_io_result::ASYNC_IO_WRONG_FAMILY;
+        }
+        else if (op.kind == async_io_op_kind::ASYNC_IO_OP_CONNECT)
+        {
+          auto& c = async_io_op_as<async_io_connect_op>(op);
+          if (!ip_fits_family(c.peer, c.socket.family))
+            return async_io_result::ASYNC_IO_WRONG_FAMILY;
+        }
+        return async_io_result::ASYNC_IO_OK;
       }
 
       /// @brief The awake instant `age_ns` before `now` (a negative age,

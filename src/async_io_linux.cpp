@@ -19,12 +19,32 @@
  * - Optional setup flags, dropped one level at a time when the kernel
  *   refuses them (EINVAL): SINGLE_ISSUER and DEFER_TASKRUN (6.0, 6.1: the
  *   queue has one owner thread by contract), SUBMIT_ALL (5.18).
- * - Entries are written to the submission queue and reach the kernel with
- *   the next io_uring_enter: submission, waits, or a full queue. Entries
- *   the kernel did not take (an interrupted submission) stay queued and go
- *   with the next call, so a submitted operation always completes.
+ * - Submission hands every entry it wrote to the kernel before it
+ *   returns, so what the kernel reads while taking an entry (gather
+ *   arrays, stream send headers, connect addresses) lives on submit's
+ *   stack. The kernel copies it then (SUBMIT_STABLE). It calls
+ *   io_uring_enter again when a kernel without SUBMIT_ALL stopped after a
+ *   failing entry (that entry still completes); when the kernel refuses
+ *   work (EAGAIN, EBUSY), it moves the tail back over its entries not
+ *   taken and reports them not submitted. Moving the tail back is safe:
+ *   without SQPOLL, the kernel reads the ring only inside io_uring_enter.
+ *   Internal entries (the wake poll, cancellations) may wait in the ring
+ *   for the next call.
+ * - What the kernel reads or writes after taking an entry lives in the
+ *   operation's native area: a stream receive's msghdr (written back when
+ *   data arrives), a datagram's msghdr, address and control data (a send
+ *   that would block is retried and reads its control data again), an
+ *   accept's address.
+ * - Sockets are non-blocking: receives use RECVMSG, never READV (a read
+ *   of an O_NONBLOCK descriptor completes with EAGAIN instead of waiting;
+ *   the socket opcodes wait and retry unless the entry asks MSG_DONTWAIT).
+ *   Sends pass MSG_NOSIGNAL; accepts SOCK_NONBLOCK | SOCK_CLOEXEC. Every
+ *   socket opcode predates 5.11, which creation already requires.
  * - user_data is the operation header's address; internal entries use
- *   small odd values no header can have (UD_WAKE, UD_CANCEL).
+ *   small odd values no header can have (UD_WAKE, UD_CANCEL). An operation
+ *   osprim refuses before the kernel (WRONG_FAMILY) goes as a NOP whose
+ *   user_data is its header's address with REJECTED_TAG set (headers are
+ *   8-aligned); its result waits in the header's native byte.
  * - Wakes: async_io_queue_wake() writes an eventfd that a one-shot poll in
  *   the ring watches (a poll rather than a read: eventfd reads only became
  *   non-blocking for io_uring in 5.12). The owner empties the eventfd,
@@ -34,6 +54,7 @@
  *   awake clock has reached the deadline, and an early one waits again.
  *********************************************************************/
 #include "internal.hpp"
+#include "socket_native.hpp"
 
 #if !OSPRIM_OS_LINUX
   #error "async_io_linux.cpp is for Linux only"
@@ -96,8 +117,13 @@ namespace osprim
       constexpr uint32_t ENTER_EXT_ARG       = 1U << 3; // 5.11
       constexpr unsigned REGISTER_PROBE      = 8;       // 5.6
       constexpr uint16_t PROBE_OP_SUPPORTED  = 1U << 0;
+      constexpr uint8_t OP_NOP               = 0;
       constexpr uint8_t OP_POLL_ADD          = 6;
+      constexpr uint8_t OP_SENDMSG           = 9;  // 5.3
+      constexpr uint8_t OP_RECVMSG           = 10; // 5.3
+      constexpr uint8_t OP_ACCEPT            = 13; // 5.5
       constexpr uint8_t OP_ASYNC_CANCEL      = 14;
+      constexpr uint8_t OP_CONNECT           = 16; // 5.5
       constexpr uint8_t OP_READ              = 22;
       constexpr uint8_t OP_WRITE             = 23;
       constexpr uint64_t OFF_SQ_RING         = 0;
@@ -143,6 +169,68 @@ namespace osprim
       /// never the address of an operation header (8-aligned).
       constexpr uint64_t UD_WAKE   = 1;
       constexpr uint64_t UD_CANCEL = 3;
+      /// @brief Set in the user_data of the NOP standing for a refused
+      /// operation (header addresses are 8-aligned: the low bits are free).
+      constexpr uint64_t REJECTED_TAG  = 4;
+      constexpr uint64_t USER_TAG_MASK = 7;
+
+      /// @brief A stream receive's native area.
+      struct stream_receive_native
+      {
+        msghdr m;
+      };
+      /// @brief A datagram send's native area (the pieces are on submit's
+      /// stack: the kernel copies them when it takes the entry).
+      struct datagram_send_native
+      {
+        msghdr m;
+        detail::native_address address;
+        detail::socket_send_control control;
+      };
+      /// @brief A datagram receive's native area.
+      struct datagram_receive_native
+      {
+        msghdr m;
+        iovec piece;
+        detail::native_address address;
+        detail::socket_receive_control control;
+      };
+      /// @brief An accept's native area, after the submission location.
+      struct accept_native
+      {
+        detail::native_address address;
+        socklen_t size;
+      };
+
+      static_assert(
+          sizeof(stream_receive_native) <= ASYNC_IO_STREAM_RECEIVE_NATIVE_SIZE);
+      static_assert(
+          sizeof(datagram_send_native) <= ASYNC_IO_DATAGRAM_SEND_NATIVE_SIZE);
+      static_assert(
+          sizeof(datagram_receive_native) <= ASYNC_IO_DATAGRAM_RECEIVE_NATIVE_SIZE);
+      static_assert(
+          detail::ASYNC_IO_ACCEPT_LOC_SIZE + sizeof(accept_native)
+          <= ASYNC_IO_ACCEPT_NATIVE_SIZE);
+      static_assert(alignof(datagram_receive_native) <= 8);
+      static_assert(alignof(datagram_send_native) <= 8);
+
+      /// @brief The native area of an operation, as `T` (created at submit).
+      template<class T>
+      T* native_of(unsigned char* native) noexcept
+      {
+        return std::launder(reinterpret_cast<T*>(native));
+      }
+
+      accept_native* accept_native_of(async_io_accept_op& op) noexcept
+      {
+        return native_of<accept_native>(
+            op.native + detail::ASYNC_IO_ACCEPT_LOC_SIZE);
+      }
+
+      uint64_t address_of(const void* p) noexcept
+      {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+      }
 
       /// @brief The backend state in async_io_queue::native.
       struct uring_queue
@@ -254,21 +342,152 @@ namespace osprim
         s->wake_armed = true;
       }
 
-      /// @brief The result of an operation that failed with `e`.
-      status<async_io_result> op_error(int e) noexcept
+      /// @brief The result of an operation that failed with `e`, mapped
+      /// as the matching try-now call maps it.
+      status<async_io_result> op_error(async_io_op_header& h, int e) noexcept
       {
         using R = async_io_result;
+        using K = async_io_op_kind;
         if (e == ECANCELED || e == EINTR)
           return fail(R::ASYNC_IO_CANCELED, e);
-        if (e == ENOSPC || e == EDQUOT)
-          return fail(R::ASYNC_IO_NO_SPACE, e);
-        if (e == EFBIG)
-          return fail(R::ASYNC_IO_FILE_TOO_LARGE, e);
-        if (e == EIO)
-          return fail(R::ASYNC_IO_IO_ERROR, e);
-        if (e == EINVAL)
-          return fail(R::ASYNC_IO_MISALIGNED, e);
+        switch (h.kind)
+        {
+        case K::ASYNC_IO_OP_READ:
+        case K::ASYNC_IO_OP_WRITE:
+          if (e == ENOSPC || e == EDQUOT)
+            return fail(R::ASYNC_IO_NO_SPACE, e);
+          if (e == EFBIG)
+            return fail(R::ASYNC_IO_FILE_TOO_LARGE, e);
+          if (e == EIO)
+            return fail(R::ASYNC_IO_IO_ERROR, e);
+          if (e == EINVAL)
+            return fail(R::ASYNC_IO_MISALIGNED, e);
+          break;
+        case K::ASYNC_IO_OP_SEND_STREAM:
+          if (e == ECONNRESET || e == EPIPE || e == ETIMEDOUT || e == ECONNABORTED)
+            return fail(R::ASYNC_IO_CONNECTION_RESET, e);
+          break;
+        case K::ASYNC_IO_OP_RECEIVE_STREAM:
+          if (e == ECONNRESET || e == EPIPE || e == ECONNABORTED)
+            return fail(R::ASYNC_IO_CONNECTION_RESET, e);
+          if (e == ETIMEDOUT)
+            return fail(R::ASYNC_IO_TIMED_OUT, e);
+          break;
+        case K::ASYNC_IO_OP_SEND_DATAGRAM:
+        {
+          const bool segmented = detail::async_io_op_as<async_io_datagram_send_op>(h)
+                                     .datagram.segment_size
+                                 != 0;
+          if (segmented && e == EIO) // this route or device cannot segment
+            return fail(R::ASYNC_IO_SEGMENTATION_UNAVAILABLE, e);
+          if (segmented && e == EINVAL) // a segment above the path MTU, or too many
+            return fail(R::ASYNC_IO_DATAGRAM_TOO_LARGE, e);
+          switch (e)
+          {
+          case EMSGSIZE:
+            return fail(R::ASYNC_IO_DATAGRAM_TOO_LARGE, e);
+          case ENETUNREACH:
+          case EHOSTUNREACH:
+          case ENETDOWN:
+          case EHOSTDOWN:
+            return fail(R::ASYNC_IO_UNREACHABLE, e);
+          case EACCES:
+          case EPERM: // a firewall rule
+            return fail(R::ASYNC_IO_ACCESS_DENIED, e);
+          case ENOBUFS:
+          case ENOMEM:
+            return fail(R::ASYNC_IO_NO_RESOURCES, e);
+          case ECONNREFUSED: // connected socket: the peer's port is closed
+            return fail(R::ASYNC_IO_REFUSED, e);
+          default:
+            break;
+          }
+          break;
+        }
+        case K::ASYNC_IO_OP_RECEIVE_DATAGRAM:
+          if (e == ECONNREFUSED) // connected socket: the peer's port is closed
+            return fail(R::ASYNC_IO_REFUSED, e);
+          break;
+        case K::ASYNC_IO_OP_CONNECT:
+          switch (e)
+          {
+          case ECONNREFUSED:
+            return fail(R::ASYNC_IO_REFUSED, e);
+          case ENETUNREACH:
+          case EHOSTUNREACH:
+          case ENETDOWN:
+          case EHOSTDOWN:
+            return fail(R::ASYNC_IO_UNREACHABLE, e);
+          case ETIMEDOUT:
+            return fail(R::ASYNC_IO_TIMED_OUT, e);
+          case EADDRNOTAVAIL:
+          case EADDRINUSE:
+            return fail(R::ASYNC_IO_ADDRESS_UNAVAILABLE, e);
+          case EACCES:
+          case EPERM:
+            return fail(R::ASYNC_IO_ACCESS_DENIED, e);
+          case EAFNOSUPPORT:
+            return fail(R::ASYNC_IO_WRONG_FAMILY, e);
+          default:
+            break;
+          }
+          break;
+        case K::ASYNC_IO_OP_ACCEPT:
+          switch (e)
+          {
+          case ECONNABORTED:
+          case EPROTO: // a protocol error on the waiting connection
+            return fail(R::ASYNC_IO_CONNECTION_RESET, e);
+          case EMFILE:
+          case ENFILE:
+            return fail(R::ASYNC_IO_TOO_MANY_OPEN, e);
+          case ENOBUFS:
+          case ENOMEM:
+            return fail(R::ASYNC_IO_NO_RESOURCES, e);
+          default:
+            break;
+          }
+          break;
+        }
         return fail(R::ASYNC_IO_SYSTEM_ERROR, e);
+      }
+
+      /// @brief Fills a completion from the kernel's result `res`.
+      void finish(async_io_completion& c, async_io_op_header& h, int res) noexcept
+      {
+        using K = async_io_op_kind;
+        if (res < 0)
+        {
+          if (h.kind == K::ASYNC_IO_OP_CONNECT && res == -EISCONN)
+            return; // connected already: OK, as for socket_connect()
+          c.result = op_error(h, -res);
+          return;
+        }
+        switch (h.kind)
+        {
+        case K::ASYNC_IO_OP_RECEIVE_DATAGRAM:
+        {
+          auto& op = detail::async_io_op_as<async_io_datagram_receive_op>(h);
+          auto* n  = native_of<datagram_receive_native>(op.native);
+          detail::socket_datagram_receive_finish(
+              n->m, n->address, static_cast<size_t>(res), false, &op.datagram);
+          c.transferred = static_cast<uint32_t>(res);
+          return;
+        }
+        case K::ASYNC_IO_OP_ACCEPT:
+        {
+          auto& op   = detail::async_io_op_as<async_io_accept_op>(h);
+          c.accepted = res;
+          if (!detail::endpoint_from_native(accept_native_of(op)->address, &op.peer))
+            op.peer = ip_endpoint{};
+          return;
+        }
+        case K::ASYNC_IO_OP_CONNECT:
+          return;
+        default:
+          c.transferred = static_cast<uint32_t>(res);
+          return;
+        }
       }
 
       /// @brief Takes completions into `out` (from index `n`), handling
@@ -301,12 +520,13 @@ namespace osprim
               break; // the rest stays for the next wait
             async_io_completion& c = out[n++];
             c                      = async_io_completion{};
+            const uint64_t tag     = cqe.user_data & USER_TAG_MASK;
             c.op                   = reinterpret_cast<async_io_op_header*>(
-                static_cast<uintptr_t>(cqe.user_data));
-            if (cqe.res >= 0)
-              c.transferred = static_cast<uint32_t>(cqe.res);
+                static_cast<uintptr_t>(cqe.user_data & ~USER_TAG_MASK));
+            if (tag == REJECTED_TAG)
+              c.result = fail(static_cast<async_io_result>(c.op->native[0]));
             else
-              c.result = op_error(-cqe.res);
+              finish(c, *c.op, cqe.res);
             --s->in_flight;
           }
           ++head;
@@ -509,40 +729,260 @@ namespace osprim
         return {};
       }
 
+      status<async_io_attach_result> platform_async_io_attach_socket(
+          async_io_queue& q, socket_handle socket) noexcept
+      {
+        // As for files: bookkeeping only
+        (void)q;
+        (void)socket;
+        return {};
+      }
+
       status<async_io_submit_result> platform_async_io_submit(
           async_io_queue& q, async_io_op_header* const* ops, size_t count,
           size_t* submitted) noexcept
       {
         using R        = async_io_submit_result;
+        using K        = async_io_op_kind;
         uring_queue* s = state(q);
-        size_t i       = 0;
-        for (; i < count && s->in_flight < s->capacity; ++i)
+        // What the kernel copies when it takes an entry: about 10 KiB
+        constexpr size_t PIECES    = 4 * SOCKET_GATHER_MAX;
+        constexpr size_t HEADERS   = 64;
+        constexpr size_t ADDRESSES = 64;
+        iovec pieces[PIECES];
+        msghdr headers[HEADERS];
+        native_address addresses[ADDRESSES];
+        size_t pieces_used    = 0;
+        size_t headers_used   = 0;
+        size_t addresses_used = 0;
+
+        // Entries from chunk_tail on stand for ops[chunk_first, i)
+        size_t i            = 0;
+        size_t chunk_first  = 0;
+        uint32_t chunk_tail = s->sq_tail;
+
+        // Hands every entry written to the kernel. On refusal, takes back
+        // this chunk's entries not taken. @return 0, or the errno
+        auto hand_over = [&]() noexcept -> int
         {
-          io_uring_sqe* sqe = get_sqe(s);
-          if (sqe == nullptr)
+          int e = 0;
+          for (;;)
           {
-            *submitted = i;
-            return fail(R::ASYNC_IO_SUBMIT_SYSTEM_ERROR, EBUSY);
+            const long r = enter(s, 0, 0, nullptr);
+            if (unsubmitted(s) == 0)
+              break;
+            if (r == -EINTR)
+              continue;
+            if (r < 0)
+            {
+              e = static_cast<int>(-r);
+              break;
+            }
+            if (r == 0) // no progress: the kernel keeps refusing
+            {
+              e = EAGAIN;
+              break;
+            }
+            // Progress: a kernel without SUBMIT_ALL stopped after a failing
+            // entry (which completes with its error); hand the rest over
           }
-          async_io_op_header& h = *ops[i];
-          async_io_file_op& op  = detail::async_io_file_op_of(h);
-          sqe->opcode =
-              h.kind == async_io_op_kind::ASYNC_IO_OP_READ ? OP_READ : OP_WRITE;
-          sqe->fd   = op.file.native;
-          sqe->off  = op.offset;
-          sqe->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(op.buffer));
-          sqe->len  = op.size;
-          sqe->user_data = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&h));
+          if (e != 0)
+          {
+            const uint32_t head = load_acquire(s->sq_khead);
+            // The first entry of this chunk the kernel did not take
+            const uint32_t keep =
+                static_cast<int32_t>(head - chunk_tail) > 0 ? head : chunk_tail;
+            const uint32_t dropped = s->sq_tail - keep;
+            s->sq_tail             = keep;
+            store_release(s->sq_ktail, s->sq_tail);
+            s->in_flight -= dropped;
+            i -= dropped;
+            return e;
+          }
+          chunk_first    = i;
+          chunk_tail     = s->sq_tail;
+          pieces_used    = 0;
+          headers_used   = 0;
+          addresses_used = 0;
+          return 0;
+        };
+
+        while (i < count && s->in_flight < s->capacity)
+        {
+          async_io_op_header& h          = *ops[i];
+          const async_io_result rejected = detail::async_io_rejection(h);
+          const bool refused             = rejected != async_io_result::ASYNC_IO_OK;
+          size_t need_pieces             = 0;
+          size_t need_headers            = 0;
+          size_t need_addresses          = 0;
+          if (!refused)
+          {
+            switch (h.kind)
+            {
+            case K::ASYNC_IO_OP_SEND_STREAM:
+              need_pieces = detail::async_io_op_as<async_io_stream_send_op>(h).count;
+              need_headers = 1;
+              break;
+            case K::ASYNC_IO_OP_RECEIVE_STREAM:
+              need_pieces =
+                  detail::async_io_op_as<async_io_stream_receive_op>(h).count;
+              break;
+            case K::ASYNC_IO_OP_SEND_DATAGRAM:
+            {
+              const uint32_t b = detail::async_io_op_as<async_io_datagram_send_op>(h)
+                                     .datagram.buffer_count;
+              need_pieces      = b == 0 ? 1 : b;
+              break;
+            }
+            case K::ASYNC_IO_OP_CONNECT:
+              need_addresses = 1;
+              break;
+            default:
+              break;
+            }
+          }
+          if (unsubmitted(s) >= s->sq_entries || pieces_used + need_pieces > PIECES
+              || headers_used + need_headers > HEADERS
+              || addresses_used + need_addresses > ADDRESSES)
+          {
+            if (const int e = hand_over(); e != 0)
+            {
+              *submitted = i;
+              return fail(R::ASYNC_IO_SUBMIT_SYSTEM_ERROR, e);
+            }
+            if (unsubmitted(s) >= s->sq_entries)
+            {
+              *submitted = i;
+              return fail(R::ASYNC_IO_SUBMIT_SYSTEM_ERROR, EBUSY);
+            }
+          }
+
+          io_uring_sqe* sqe = &s->sqes[s->sq_tail & s->sq_mask];
+          ::memset(sqe, 0, sizeof(*sqe));
+          sqe->user_data = address_of(&h);
+          if (refused)
+          {
+            // Completes at once, with the result kept in the header
+            h.native[0]    = static_cast<unsigned char>(rejected);
+            sqe->opcode    = OP_NOP;
+            sqe->fd        = -1;
+            sqe->user_data = address_of(&h) | REJECTED_TAG;
+          }
+          else
+            switch (h.kind)
+            {
+            case K::ASYNC_IO_OP_READ:
+            case K::ASYNC_IO_OP_WRITE:
+            {
+              async_io_file_op& op = detail::async_io_file_op_of(h);
+              sqe->opcode = h.kind == K::ASYNC_IO_OP_READ ? OP_READ : OP_WRITE;
+              sqe->fd     = op.file.native;
+              sqe->off    = op.offset;
+              sqe->addr   = address_of(op.buffer);
+              sqe->len    = op.size;
+              break;
+            }
+            case K::ASYNC_IO_OP_SEND_STREAM:
+            {
+              auto& op  = detail::async_io_op_as<async_io_stream_send_op>(h);
+              iovec* p  = pieces + pieces_used;
+              msghdr* m = &headers[headers_used];
+              *m        = msghdr{};
+              for (uint32_t b = 0; b < op.count; ++b)
+                p[b] =
+                    iovec{const_cast<void*>(op.buffers[b].data), op.buffers[b].size};
+              m->msg_iov    = p;
+              m->msg_iovlen = op.count;
+              pieces_used += op.count;
+              headers_used += 1;
+              sqe->opcode   = OP_SENDMSG;
+              sqe->fd       = op.socket.native;
+              sqe->addr     = address_of(m);
+              sqe->len      = 1;
+              sqe->rw_flags = MSG_NOSIGNAL; // msg_flags shares this field
+              break;
+            }
+            case K::ASYNC_IO_OP_RECEIVE_STREAM:
+            {
+              auto& op = detail::async_io_op_as<async_io_stream_receive_op>(h);
+              auto* n  = new (op.native) stream_receive_native{};
+              iovec* p = pieces + pieces_used;
+              for (uint32_t b = 0; b < op.count; ++b)
+                p[b] = iovec{op.buffers[b].data, op.buffers[b].size};
+              n->m.msg_iov    = p;
+              n->m.msg_iovlen = op.count;
+              pieces_used += op.count;
+              sqe->opcode = OP_RECVMSG;
+              sqe->fd     = op.socket.native;
+              sqe->addr   = address_of(&n->m);
+              sqe->len    = 1;
+              break;
+            }
+            case K::ASYNC_IO_OP_SEND_DATAGRAM:
+            {
+              auto& op = detail::async_io_op_as<async_io_datagram_send_op>(h);
+              auto* n  = new (op.native) datagram_send_native{};
+              detail::socket_datagram_send_header(
+                  n->m, op.datagram, op.socket.family, &n->address,
+                  pieces + pieces_used, &n->control);
+              pieces_used += need_pieces;
+              sqe->opcode   = OP_SENDMSG;
+              sqe->fd       = op.socket.native;
+              sqe->addr     = address_of(&n->m);
+              sqe->len      = 1;
+              sqe->rw_flags = MSG_NOSIGNAL; // msg_flags shares this field
+              break;
+            }
+            case K::ASYNC_IO_OP_RECEIVE_DATAGRAM:
+            {
+              auto& op = detail::async_io_op_as<async_io_datagram_receive_op>(h);
+              auto* n  = new (op.native) datagram_receive_native{};
+              detail::socket_datagram_receive_header(
+                  n->m, op.datagram, &n->address, &n->piece, &n->control);
+              sqe->opcode = OP_RECVMSG;
+              sqe->fd     = op.socket.native;
+              sqe->addr   = address_of(&n->m);
+              sqe->len    = 1;
+              break;
+            }
+            case K::ASYNC_IO_OP_CONNECT:
+            {
+              auto& op           = detail::async_io_op_as<async_io_connect_op>(h);
+              native_address* a  = &addresses[addresses_used++];
+              const socklen_t sz = endpoint_to_native(op.peer, op.socket.family, a);
+              sqe->opcode        = OP_CONNECT;
+              sqe->fd            = op.socket.native;
+              sqe->addr          = address_of(a);
+              sqe->off           = sz; // the address length, by value
+              break;
+            }
+            case K::ASYNC_IO_OP_ACCEPT:
+            {
+              auto& op = detail::async_io_op_as<async_io_accept_op>(h);
+              auto* n  = new (op.native + ASYNC_IO_ACCEPT_LOC_SIZE) accept_native{};
+              n->size  = static_cast<socklen_t>(sizeof(n->address));
+              sqe->opcode = OP_ACCEPT;
+              sqe->fd     = op.listener.native;
+              sqe->addr   = address_of(&n->address);
+              sqe->off    = address_of(&n->size); // the length, by address
+              // accept_flags shares this field
+              sqe->rw_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
+              break;
+            }
+            }
           ++s->sq_tail;
           ++s->in_flight;
+          ++i;
+        }
+        if (s->sq_tail != chunk_tail)
+        {
+          if (const int e = hand_over(); e != 0)
+          {
+            *submitted = i;
+            return fail(R::ASYNC_IO_SUBMIT_SYSTEM_ERROR, e);
+          }
         }
         *submitted = i;
-        if (i != 0)
-        {
-          const long r = enter(s, 0, 0, nullptr);
-          if (r < 0 && !transient(r))
-            return fail(R::ASYNC_IO_SUBMIT_SYSTEM_ERROR, static_cast<int>(-r));
-        }
         return {};
       }
 

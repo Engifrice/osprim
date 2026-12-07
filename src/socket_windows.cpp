@@ -15,8 +15,9 @@
  *   take IPv4-level options for their IPv4 traffic).
  * - datagrams: one WSASendMsg or WSARecvMsg call per record (Windows has
  *   no batched call). WSARecvMsg is an extension function, looked up once
- *   by initialize(); it reports a truncated datagram as WSAEMSGSIZE, with
- *   the buffer filled.
+ *   by initialize() (with AcceptEx, ConnectEx and GetAcceptExSockaddrs,
+ *   for the completion queue); it reports a truncated datagram as
+ *   WSAEMSGSIZE, with the buffer filled.
  * - extras: IP_PKTINFO / IPV6_PKTINFO, IP_RECVECN / IPV6_RECVECN, and
  *   SIO_TIMESTAMPING (build 20348+: the SO_TIMESTAMP control message holds
  *   QPC ticks). Sends set the source with IP_PKTINFO / IPV6_PKTINFO and
@@ -44,6 +45,7 @@
 #endif
 
 #include "socket_address.hpp"
+#include "socket_native.hpp"
 
 #include <mstcpip.h>
 #include <mswsock.h>
@@ -118,33 +120,73 @@ namespace osprim
         return static_cast<SOCKET>(n);
       }
 
-      /// @brief WSARecvMsg, an extension function looked up by
-      /// initialize() (null if the lookup failed; the error is kept).
-      LPFN_WSARECVMSG g_recv_msg = nullptr;
-      int g_recv_msg_error       = 0;
+      /// @brief Extension functions looked up by initialize() (null if
+      /// the lookup failed; the error is kept).
+      detail::socket_extensions g_ext{};
+      /// @brief WSARecvMsg, as the try-now receive calls it.
+      LPFN_WSARECVMSG& g_recv_msg = g_ext.recv_msg;
+      int& g_recv_msg_error       = g_ext.recv_msg_error;
 
-      /// @brief Looks up WSARecvMsg through a temporary UDP socket.
-      void load_recv_msg() noexcept
+      /// @brief A temporary socket of `type` for looking up extension
+      /// functions (IPv6 if IPv4 is disabled).
+      SOCKET lookup_socket(int type, int protocol) noexcept
       {
-        g_recv_msg = nullptr;
-        SOCKET s   = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, 0);
+        SOCKET s = ::WSASocketW(AF_INET, type, protocol, nullptr, 0, 0);
         if (s == INVALID_SOCKET) // IPv4 disabled
-          s = ::WSASocketW(AF_INET6, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, 0);
-        if (s == INVALID_SOCKET)
-        {
-          g_recv_msg_error = ::WSAGetLastError();
-          return;
-        }
-        GUID id     = WSAID_WSARECVMSG;
+          s = ::WSASocketW(AF_INET6, type, protocol, nullptr, 0, 0);
+        return s;
+      }
+
+      /// @brief Looks up one extension function of the provider of `s`.
+      /// @return 0, or the error
+      template<class F>
+      int lookup_extension(SOCKET s, GUID id, F* out) noexcept
+      {
         DWORD bytes = 0;
         if (::WSAIoctl(
-                s, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof(id), &g_recv_msg,
-                sizeof(g_recv_msg), &bytes, nullptr, nullptr)
-            != 0)
+                s, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof(id), out,
+                sizeof(*out), &bytes, nullptr, nullptr)
+            == 0)
+          return 0;
+        *out = nullptr;
+        return ::WSAGetLastError();
+      }
+
+      /// @brief Looks up WSARecvMsg through a temporary UDP socket, and the
+      /// TCP functions of the completion queue through a TCP one.
+      void load_extensions() noexcept
+      {
+        g_ext    = detail::socket_extensions{};
+        SOCKET s = lookup_socket(SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET)
+          g_ext.recv_msg_error = ::WSAGetLastError();
+        else
         {
-          g_recv_msg       = nullptr;
-          g_recv_msg_error = ::WSAGetLastError();
+          GUID recv_msg_id     = WSAID_WSARECVMSG;
+          g_ext.recv_msg_error = lookup_extension(s, recv_msg_id, &g_ext.recv_msg);
+          ::closesocket(s);
         }
+        s = lookup_socket(SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET)
+        {
+          g_ext.tcp_error = ::WSAGetLastError();
+          return;
+        }
+        GUID accept_id    = WSAID_ACCEPTEX;
+        GUID connect_id   = WSAID_CONNECTEX;
+        GUID addresses_id = WSAID_GETACCEPTEXSOCKADDRS;
+        int e             = lookup_extension(s, accept_id, &g_ext.accept_ex);
+        if (e == 0)
+          e = lookup_extension(s, connect_id, &g_ext.connect_ex);
+        if (e == 0)
+          e = lookup_extension(s, addresses_id, &g_ext.get_accept_ex_sockaddrs);
+        if (e != 0)
+        {
+          g_ext.accept_ex               = nullptr;
+          g_ext.connect_ex              = nullptr;
+          g_ext.get_accept_ex_sockaddrs = nullptr;
+        }
+        g_ext.tcp_error = e;
         ::closesocket(s);
       }
 
@@ -164,12 +206,9 @@ namespace osprim
       /// Receive: packet info, ECN, a timestamp and the segment size. Send:
       /// packet info, ECN and the segment size.
       template<size_t N>
-      struct control_room
-      {
-        alignas(WSACMSGHDR) char bytes[N];
-      };
-      using receive_control = control_room<160>;
-      using send_control    = control_room<96>;
+      using control_room    = detail::socket_control_room<N>;
+      using receive_control = detail::socket_receive_control;
+      using send_control    = detail::socket_send_control;
 
       /// @brief Appends one control message at `*used`.
       template<size_t N>
@@ -313,6 +352,25 @@ namespace osprim
             r->segment_size = static_cast<uint16_t>(value);
           }
         }
+      }
+
+      /// @brief Fills a record from a received header; `size` is the number
+      /// of bytes copied.
+      void finish_receive(
+          WSAMSG& m, const detail::native_address& address, size_t size,
+          bool truncated, receive_clock* now, datagram_receive* r) noexcept
+      {
+        r->size      = static_cast<uint32_t>(size);
+        r->truncated = truncated || (m.dwFlags & MSG_TRUNC) != 0;
+        if (!detail::endpoint_from_native(address, &r->from))
+          r->from = ip_endpoint{};
+        r->present         = datagram_extra::DATAGRAM_EXTRA_NONE;
+        r->ecn             = 0;
+        r->local           = ip_endpoint{};
+        r->interface_index = 0;
+        r->received_at     = awake_instant{0};
+        r->segment_size    = 0;
+        read_control(m, now, r);
       }
 
       /// @param segmented The record had a segment size
@@ -471,8 +529,9 @@ namespace osprim
         const int r = ::WSAStartup(MAKEWORD(2, 2), &data);
         if (r != 0)
           return fail(initialize_result::INITIALIZE_SYSTEM_ERROR, r);
-        // Not fatal: receives report the lookup error instead
-        load_recv_msg();
+        // Not fatal: receives (and the completion queue's TCP operations)
+        // report the lookup error instead
+        load_extensions();
         LARGE_INTEGER hz;
         ::QueryPerformanceFrequency(&hz);
         g_qpc_hz = hz.QuadPart;
@@ -481,7 +540,7 @@ namespace osprim
 
       void platform_socket_deinitialize() noexcept
       {
-        g_recv_msg = nullptr;
+        g_ext = detail::socket_extensions{};
         ::WSACleanup();
       }
 
@@ -1016,28 +1075,8 @@ namespace osprim
             *sent = i;
             return fail(datagram_send_result::DATAGRAM_SEND_WRONG_FAMILY);
           }
-          // An empty datagram is sent as one zero-length piece: a message
-          // with no buffer at all is refused
-          static char empty = 0;
-          pieces[0]         = WSABUF{0, &empty};
-          for (uint32_t b = 0; b < r.buffer_count; ++b)
-          {
-            pieces[b].len = r.buffers[b].size;
-            pieces[b].buf =
-                const_cast<char*>(static_cast<const char*>(r.buffers[b].data));
-          }
           WSAMSG m{};
-          if (!endpoint_is_connected_peer(
-                  r.to)) // else no address: the connected peer
-          {
-            m.name    = &address.base;
-            m.namelen = endpoint_to_native(r.to, s.family, &address);
-          }
-          m.lpBuffers               = pieces;
-          m.dwBufferCount           = r.buffer_count == 0 ? 1 : r.buffer_count;
-          const size_t control_size = fill_send_control(r, s.family, &control);
-          if (control_size != 0)
-            m.Control = WSABUF{static_cast<ULONG>(control_size), control.bytes};
+          socket_datagram_send_header(m, r, s.family, &address, pieces, &control);
           DWORD bytes = 0;
           if (::WSASendMsg(sock, &m, 0, &bytes, nullptr, nullptr) != 0)
           {
@@ -1063,20 +1102,12 @@ namespace osprim
         for (size_t i = 0; i < count; ++i)
         {
           datagram_receive& r = records[i];
-          WSABUF piece{r.capacity, static_cast<char*>(r.buffer)};
+          WSABUF piece{};
           WSAMSG m{};
-          m.name          = &address.base;
-          m.namelen       = static_cast<INT>(sizeof(address));
-          m.lpBuffers     = &piece;
-          m.dwBufferCount = 1;
-          m.Control =
-              WSABUF{static_cast<ULONG>(sizeof(control.bytes)), control.bytes};
+          socket_datagram_receive_header(m, r, &address, &piece, &control);
           DWORD bytes = 0;
           if (g_recv_msg(sock, &m, &bytes, nullptr, nullptr) == 0)
-          {
-            r.size      = bytes;
-            r.truncated = (m.dwFlags & MSG_TRUNC) != 0;
-          }
+            finish_receive(m, address, bytes, false, &now, &r);
           else
           {
             const int e = ::WSAGetLastError();
@@ -1090,21 +1121,70 @@ namespace osprim
                 return fail(R::DATAGRAM_RECEIVE_SYSTEM_ERROR, e);
               return {};
             }
-            r.size      = r.capacity;
-            r.truncated = true;
+            finish_receive(m, address, r.capacity, true, &now, &r);
           }
-          if (!endpoint_from_native(address, &r.from))
-            r.from = ip_endpoint{};
-          r.present         = datagram_extra::DATAGRAM_EXTRA_NONE;
-          r.ecn             = 0;
-          r.local           = ip_endpoint{};
-          r.interface_index = 0;
-          r.received_at     = awake_instant{0};
-          r.segment_size    = 0;
-          read_control(m, &now, &r);
         }
         *received = count;
         return {};
+      }
+
+      /*****************************/
+      /* SHARED WITH ASYNC I/O     */
+      /*****************************/
+
+      void socket_datagram_send_header(
+          WSAMSG& m, const datagram_send& r, socket_family f,
+          native_address* address, WSABUF* pieces,
+          socket_send_control* control) noexcept
+      {
+        // An empty datagram is sent as one zero-length piece: a message
+        // with no buffer at all is refused
+        static char empty = 0;
+        m                 = WSAMSG{};
+        pieces[0]         = WSABUF{0, &empty};
+        for (uint32_t b = 0; b < r.buffer_count; ++b)
+        {
+          pieces[b].len = r.buffers[b].size;
+          pieces[b].buf =
+              const_cast<char*>(static_cast<const char*>(r.buffers[b].data));
+        }
+        if (!endpoint_is_connected_peer(r.to)) // else no address: the connected peer
+        {
+          m.name    = &address->base;
+          m.namelen = endpoint_to_native(r.to, f, address);
+        }
+        m.lpBuffers               = pieces;
+        m.dwBufferCount           = r.buffer_count == 0 ? 1 : r.buffer_count;
+        const size_t control_size = fill_send_control(r, f, control);
+        if (control_size != 0)
+          m.Control = WSABUF{static_cast<ULONG>(control_size), control->bytes};
+      }
+
+      void socket_datagram_receive_header(
+          WSAMSG& m, const datagram_receive& r, native_address* address,
+          WSABUF* piece, socket_receive_control* control) noexcept
+      {
+        *piece          = WSABUF{r.capacity, static_cast<char*>(r.buffer)};
+        m               = WSAMSG{};
+        m.name          = &address->base;
+        m.namelen       = static_cast<INT>(sizeof(*address));
+        m.lpBuffers     = piece;
+        m.dwBufferCount = 1;
+        m.Control =
+            WSABUF{static_cast<ULONG>(sizeof(control->bytes)), control->bytes};
+      }
+
+      void socket_datagram_receive_finish(
+          WSAMSG& m, const native_address& address, size_t size, bool truncated,
+          datagram_receive* r) noexcept
+      {
+        receive_clock now;
+        finish_receive(m, address, size, truncated, &now, r);
+      }
+
+      const socket_extensions& socket_extensions_get() noexcept
+      {
+        return g_ext;
       }
     } // namespace detail
   } // namespace v0_1

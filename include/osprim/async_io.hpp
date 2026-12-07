@@ -1,19 +1,21 @@
 /*****************************************************************/ /**
  * @file   async_io.hpp
- * @brief  Asynchronous reads and writes of regular files, where the kernel
- * performs them: I/O completion ports (Windows) and io_uring (Linux).
+ * @brief  Asynchronous file reads and writes and socket operations, where
+ * the kernel performs them: I/O completion ports (Windows) and io_uring
+ * (Linux).
  *
  * Which function do I need?
  *
- * | Goal                                          | Use                         |
- * |-----------------------------------------------|-----------------------------|
- * | Know at compile time if the platform has it   | ASYNC_IO_AVAILABLE          |
- * | Create a queue (and know if the OS allows it) | async_io_queue_create()     |
- * | Let a file be used with a queue               | async_io_queue_attach()     |
- * | Start reads and writes                        | async_io_queue_submit()     |
- * | Collect finished operations, with a deadline  | async_io_queue_wait()       |
- * | Stop an operation early                       | async_io_queue_cancel()     |
- * | Wake the queue's owner from another thread    | async_io_queue_wake()       |
+ * | Goal                                          | Use                            |
+ * |-----------------------------------------------|--------------------------------|
+ * | Know at compile time if the platform has it   | ASYNC_IO_AVAILABLE             |
+ * | Create a queue (and know if the OS allows it) | async_io_queue_create()        |
+ * | Let a file be used with a queue               | async_io_queue_attach()        |
+ * | Let a socket be used with a queue             | async_io_queue_attach_socket() |
+ * | Start operations                              | async_io_queue_submit()        |
+ * | Collect finished operations, with a deadline  | async_io_queue_wait()          |
+ * | Stop an operation early                       | async_io_queue_cancel()        |
+ * | Wake the queue's owner from another thread    | async_io_queue_wake()          |
  *
  * osprim offers asynchronous I/O only where the kernel performs it, and
  * never emulates it with threads.
@@ -37,18 +39,24 @@
  *   adopted (Windows: adopted handles must be overlapped). Reads and
  *   writes only: flush, size changes and opening stay synchronous file_
  *   calls, because no Windows backend performs them asynchronously.
+ * - Sockets opened by socket_open() or accepted by osprim: stream sends
+ *   and receives, datagram sends and receives (one datagram per
+ *   operation), TCP connect and accept.
  * - Operations are owned by the caller: the library never allocates. Each
- *   kind has its own struct (async_io_file_op), whose first member is an
- *   async_io_op_header: submission takes headers, so files (and later
- *   sockets) go in one batch. An operation must stay valid and must not
- *   move from async_io_queue_submit() until async_io_queue_wait() returns
- *   its completion. So must its buffer, which belongs to the kernel in
- *   between.
+ *   kind has its own struct (async_io_file_op, async_io_stream_send_op,
+ *   ...), whose first member is an async_io_op_header: submission takes
+ *   headers, so files and sockets go in one batch. An operation must stay
+ *   valid and must not move from async_io_queue_submit() until
+ *   async_io_queue_wait() returns its completion. So must its buffers,
+ *   which belong to the kernel in between. Arrays of pieces (`buffers`)
+ *   are only read during async_io_queue_submit().
  * - Every submitted operation completes exactly once, through
  *   async_io_queue_wait(), which returns one async_io_completion per
- *   finished operation (its result and byte count: the operation struct is
- *   not written): success, failure and cancellation alike. Even an
- *   operation that fails or finishes during submission arrives this way.
+ *   finished operation (its result and byte count): success, failure and
+ *   cancellation alike. Even an operation that fails or finishes during
+ *   submission arrives this way. The operation struct is not written,
+ *   except a datagram receive's `datagram` (the sender and the extras,
+ *   too large for every completion).
  * - A queue has one owner thread, the only one that submits, waits,
  *   cancels and attaches. async_io_queue_wake() is the one function any
  *   thread may call.
@@ -57,7 +65,18 @@
  * - Attaching is permanent: a file is attached to at most one queue for
  *   the rest of its life, and asynchronous operations on it go through that
  *   queue only. Blocking calls (file_read_at(), ...) keep working on an
- *   attached file. This is the Windows rule, applied everywhere.
+ *   attached file. This is the Windows rule, applied everywhere. Sockets
+ *   follow the same rule; the try-now calls of socket.hpp keep working on
+ *   them.
+ * - Sockets: at most one stream send and one stream receive in flight per
+ *   socket (io_uring does not keep two sends of one socket in order: a
+ *   short first send could be overtaken), and no try-now receive while a
+ *   queued one is in flight on the same TCP socket. A queued send may
+ *   finish short: submit the rest once its completion was returned.
+ * - Close a socket only with none of its operations in flight: cancel
+ *   them and collect their completions first. Linux keeps them running
+ *   after the socket is closed (io_uring holds its own reference).
+ *   Checked in tracked builds.
  * - Buffered and unbuffered files both work. Unbuffered files follow
  *   file_unbuffered_alignment() as for file_read_at() (checked in tracked
  *   builds at submission), and are the most predictable: reads and writes
@@ -114,18 +133,52 @@ namespace osprim
     /// @brief Bytes of backend storage in an async_io_queue: the port,
     /// counters and the wake flag.
     inline constexpr size_t ASYNC_IO_QUEUE_NATIVE_SIZE = 64;
+    /// @brief Bytes of backend storage in a stream receive: unused
+    /// (WSARecv keeps nothing after the call).
+    inline constexpr size_t ASYNC_IO_STREAM_RECEIVE_NATIVE_SIZE = 8;
+    /// @brief Bytes of backend storage in a datagram send: the WSAMSG,
+    /// the destination address and the control data.
+    inline constexpr size_t ASYNC_IO_DATAGRAM_SEND_NATIVE_SIZE = 184;
+    /// @brief Bytes of backend storage in a datagram receive: the WSAMSG,
+    /// its buffer, the sender address and the control data.
+    inline constexpr size_t ASYNC_IO_DATAGRAM_RECEIVE_NATIVE_SIZE = 264;
+    /// @brief Bytes of backend storage in an accept: the tracking
+    /// location, the new socket and AcceptEx's address buffer.
+    inline constexpr size_t ASYNC_IO_ACCEPT_NATIVE_SIZE = 120;
 #elif OSPRIM_OS_LINUX
-    /// @brief Bytes of backend storage in an operation header: unused (io_uring
-    /// keeps everything in the rings), kept so the layout has the member.
+    /// @brief Bytes of backend storage in an operation header: the result
+    /// of an operation refused before reaching the kernel (io_uring keeps
+    /// everything else in the rings).
     inline constexpr size_t ASYNC_IO_OP_NATIVE_SIZE = 8;
     /// @brief Bytes of backend storage in an async_io_queue: the ring
     /// descriptor, its mappings, the wake eventfd and counters.
     inline constexpr size_t ASYNC_IO_QUEUE_NATIVE_SIZE = 256;
+    /// @brief Bytes of backend storage in a stream receive: the msghdr
+    /// (the kernel writes it back when data arrives).
+    inline constexpr size_t ASYNC_IO_STREAM_RECEIVE_NATIVE_SIZE = 56;
+    /// @brief Bytes of backend storage in a datagram send: the msghdr,
+    /// the destination address and the control data (read again when a
+    /// send that would block is retried).
+    inline constexpr size_t ASYNC_IO_DATAGRAM_SEND_NATIVE_SIZE = 184;
+    /// @brief Bytes of backend storage in a datagram receive: the msghdr,
+    /// its buffer, the sender address and the control data.
+    inline constexpr size_t ASYNC_IO_DATAGRAM_RECEIVE_NATIVE_SIZE = 264;
+    /// @brief Bytes of backend storage in an accept: the tracking
+    /// location and the peer address.
+    inline constexpr size_t ASYNC_IO_ACCEPT_NATIVE_SIZE = 56;
 #else
     /// @brief No backend: minimal storage.
     inline constexpr size_t ASYNC_IO_OP_NATIVE_SIZE = 8;
     /// @brief No backend: minimal storage.
     inline constexpr size_t ASYNC_IO_QUEUE_NATIVE_SIZE = 8;
+    /// @brief No backend: minimal storage.
+    inline constexpr size_t ASYNC_IO_STREAM_RECEIVE_NATIVE_SIZE = 8;
+    /// @brief No backend: minimal storage.
+    inline constexpr size_t ASYNC_IO_DATAGRAM_SEND_NATIVE_SIZE = 8;
+    /// @brief No backend: minimal storage.
+    inline constexpr size_t ASYNC_IO_DATAGRAM_RECEIVE_NATIVE_SIZE = 8;
+    /// @brief No backend: minimal storage.
+    inline constexpr size_t ASYNC_IO_ACCEPT_NATIVE_SIZE = 8;
 #endif
 
     /*****************************/
@@ -202,6 +255,15 @@ namespace osprim
         async_io_queue& q, file_handle file,
         std::source_location loc = std::source_location::current()) noexcept;
 
+    /// @brief Attaches `socket` to `q` for the rest of the socket's life
+    /// (CreateIoCompletionPort; Linux: bookkeeping only). The try-now
+    /// calls of socket.hpp keep working on it.
+    /// @pre Called by the owner; `socket` open, not registered_io, and
+    /// attached to no queue, this one included (checked in tracked builds)
+    OSPRIM_API status<async_io_attach_result> async_io_queue_attach_socket(
+        async_io_queue& q, socket_handle socket,
+        std::source_location loc = std::source_location::current()) noexcept;
+
     /*****************************/
     /* OPERATIONS                */
     /*****************************/
@@ -209,8 +271,14 @@ namespace osprim
     /// @brief What an operation does, and so which struct holds it.
     enum class async_io_op_kind : uint8_t
     {
-      ASYNC_IO_OP_READ,  ///< async_io_file_op
-      ASYNC_IO_OP_WRITE, ///< async_io_file_op
+      ASYNC_IO_OP_READ,             ///< async_io_file_op
+      ASYNC_IO_OP_WRITE,            ///< async_io_file_op
+      ASYNC_IO_OP_SEND_STREAM,      ///< async_io_stream_send_op
+      ASYNC_IO_OP_RECEIVE_STREAM,   ///< async_io_stream_receive_op
+      ASYNC_IO_OP_SEND_DATAGRAM,    ///< async_io_datagram_send_op
+      ASYNC_IO_OP_RECEIVE_DATAGRAM, ///< async_io_datagram_receive_op
+      ASYNC_IO_OP_CONNECT,          ///< async_io_connect_op
+      ASYNC_IO_OP_ACCEPT,           ///< async_io_accept_op
     };
 
     /// @brief The first member of every operation struct. The caller sets
@@ -246,16 +314,120 @@ namespace osprim
       uint32_t size;
     };
 
+    /// @brief One send on a connected TCP socket. `transferred` may be
+    /// below the total: submit the rest after the completion.
+    struct async_io_stream_send_op
+    {
+      /// @brief `kind` is ASYNC_IO_OP_SEND_STREAM.
+      async_io_op_header header;
+      /// @brief A connected STREAM socket attached to the queue.
+      socket_handle socket;
+      /// @brief 1 to SOCKET_GATHER_MAX pieces, sent in order. The array is
+      /// read during submission only; the bytes belong to the kernel
+      /// until the completion.
+      const socket_buffer* buffers;
+      uint32_t count;
+    };
+
+    /// @brief One receive on a connected TCP socket: completes once data
+    /// arrived (`transferred` > 0) or at the end of the stream (OK, 0).
+    struct async_io_stream_receive_op
+    {
+      /// @brief `kind` is ASYNC_IO_OP_RECEIVE_STREAM.
+      async_io_op_header header;
+      /// @brief A connected STREAM socket attached to the queue.
+      socket_handle socket;
+      /// @brief 1 to SOCKET_GATHER_MAX pieces, filled in order, with room
+      /// for at least one byte. The array is read during submission only;
+      /// the bytes belong to the kernel until the completion.
+      const socket_mutable_buffer* buffers;
+      uint32_t count;
+      /// @brief Backend storage, owned by the library while in flight.
+      alignas(8) unsigned char native[ASYNC_IO_STREAM_RECEIVE_NATIVE_SIZE];
+    };
+
+    /// @brief One datagram to send, as socket_send_datagrams() takes it.
+    struct async_io_datagram_send_op
+    {
+      /// @brief `kind` is ASYNC_IO_OP_SEND_DATAGRAM.
+      async_io_op_header header;
+      /// @brief A DATAGRAM socket attached to the queue.
+      socket_handle socket;
+      /// @brief The datagram: at most SOCKET_GATHER_MAX buffers (the array
+      /// is read during submission only), extras as for try-now. A `to`
+      /// or `local` that does not suit the socket's family completes with
+      /// WRONG_FAMILY.
+      datagram_send datagram;
+      /// @brief Backend storage, owned by the library while in flight.
+      alignas(8) unsigned char native[ASYNC_IO_DATAGRAM_SEND_NATIVE_SIZE];
+    };
+
+    /// @brief One datagram to receive.
+    struct async_io_datagram_receive_op
+    {
+      /// @brief `kind` is ASYNC_IO_OP_RECEIVE_DATAGRAM.
+      async_io_op_header header;
+      /// @brief A DATAGRAM socket attached to the queue.
+      socket_handle socket;
+      /// @brief In: `buffer` and `capacity`. Out, on OK: every other field,
+      /// written by async_io_queue_wait() before it returns the completion
+      /// (`size` equals the completion's `transferred`).
+      datagram_receive datagram;
+      /// @brief Backend storage, owned by the library while in flight.
+      alignas(8) unsigned char native[ASYNC_IO_DATAGRAM_RECEIVE_NATIVE_SIZE];
+    };
+
+    /// @brief One TCP connect. Windows binds an unbound socket to the
+    /// wildcard address first, as connect does implicitly elsewhere.
+    struct async_io_connect_op
+    {
+      /// @brief `kind` is ASYNC_IO_OP_CONNECT.
+      async_io_op_header header;
+      /// @brief A STREAM socket attached to the queue, not connected.
+      socket_handle socket;
+      /// @brief Where to connect. One that does not suit the socket's
+      /// family completes with WRONG_FAMILY.
+      ip_endpoint peer;
+    };
+
+    /// @brief One TCP accept. The new socket arrives in the completion's
+    /// `accepted`, set up like an opened one (non-blocking, not inherited)
+    /// and attached to no queue: its handle is
+    /// socket_handle{accepted, listener.kind, listener.family}. It is
+    /// tracked under the location of the submission.
+    struct async_io_accept_op
+    {
+      /// @brief `kind` is ASYNC_IO_OP_ACCEPT.
+      async_io_op_header header;
+      /// @brief A listening STREAM socket attached to the queue.
+      socket_handle listener;
+      /// @brief Out, on OK: the peer, written by async_io_queue_wait().
+      ip_endpoint peer;
+      /// @brief Backend storage, owned by the library while in flight.
+      alignas(8) unsigned char native[ASYNC_IO_ACCEPT_NATIVE_SIZE];
+    };
+
     /// @brief How an operation ended. Each value says which kinds produce it.
     enum class async_io_result : uint8_t
     {
-      ASYNC_IO_OK, ///< Any kind. READ, WRITE: `transferred` < `size` at the end of the file (READ), or when space ran out (WRITE)
+      ASYNC_IO_OK, ///< Any kind. READ, WRITE: `transferred` < `size` at the end of the file (READ), or when space ran out (WRITE). RECEIVE_STREAM: 0 bytes is the end of the stream. RECEIVE_DATAGRAM: a truncated datagram sets `datagram.truncated`
       ASYNC_IO_CANCELED, ///< Any kind: async_io_queue_cancel() stopped it (`transferred` may be > 0)
       ASYNC_IO_NO_SPACE,       ///< WRITE: disk full or quota reached
       ASYNC_IO_FILE_TOO_LARGE, ///< WRITE: above the filesystem's file size limit
       ASYNC_IO_IO_ERROR,       ///< READ, WRITE: the device failed
       ASYNC_IO_MISALIGNED, ///< READ, WRITE: unbuffered file and unaligned offset, size or buffer
-      ASYNC_IO_SYSTEM_ERROR, ///< Any kind: any other refusal (see native_code)
+      ASYNC_IO_SYSTEM_ERROR,     ///< Any kind: any other refusal (see native_code)
+      ASYNC_IO_CONNECTION_RESET, ///< SEND_STREAM, RECEIVE_STREAM: the connection was reset or aborted. ACCEPT: a waiting connection was reset by its peer (submit again)
+      ASYNC_IO_TIMED_OUT, ///< RECEIVE_STREAM: the peer stopped answering (retransmissions or keepalives). CONNECT: the peer never answered
+      ASYNC_IO_REFUSED, ///< CONNECT: nothing listens on the peer's port. SEND_DATAGRAM, RECEIVE_DATAGRAM: connected socket, the peer's port was reported closed (once; the socket keeps working)
+      ASYNC_IO_UNREACHABLE, ///< CONNECT, SEND_DATAGRAM: no route to the network or host
+      ASYNC_IO_ACCESS_DENIED, ///< CONNECT, SEND_DATAGRAM: firewall rules; broadcast without socket_set_broadcast()
+      ASYNC_IO_ADDRESS_UNAVAILABLE, ///< CONNECT: no free local port, or the local address is gone
+      ASYNC_IO_WRONG_FAMILY, ///< CONNECT, SEND_DATAGRAM: the address does not suit the socket's family (no system call made)
+      ASYNC_IO_DATAGRAM_TOO_LARGE, ///< SEND_DATAGRAM: larger than the protocol allows (or the path MTU with dont_fragment)
+      ASYNC_IO_SEGMENTATION_UNAVAILABLE, ///< SEND_DATAGRAM: `segment_size` set and this OS, route or card cannot cut it
+      ASYNC_IO_NO_RESOURCES, ///< SEND_DATAGRAM, ACCEPT: the OS ran out of buffers or memory
+      ASYNC_IO_TOO_MANY_OPEN, ///< ACCEPT: the process or system limit on open handles
     };
 
     /// @brief One finished operation, as async_io_queue_wait() returns it.
@@ -265,9 +437,9 @@ namespace osprim
       /// It is no longer in flight and belongs to the caller again.
       async_io_op_header* op;
       status<async_io_result> result;
-      /// @brief Bytes transferred.
+      /// @brief Bytes transferred (0 for CONNECT and ACCEPT).
       uint32_t transferred;
-      /// @brief The accepted socket (socket accept operations only).
+      /// @brief The accepted socket (ACCEPT completing OK only).
       native_socket_t accepted;
       /// @brief The buffer the kernel picked (operations using a buffer
       /// pool only).
@@ -294,11 +466,18 @@ namespace osprim
     /// operation is reported through its completion, never here.
     /// On return, `ops[0..submitted)` are in flight and complete through
     /// async_io_queue_wait(); the others were not started and stay the
-    /// caller's. May block (see the rules above).
+    /// caller's. Linux: every operation counted in `submitted` was taken by
+    /// the kernel (piece arrays are free again). May block (see the rules
+    /// above).
     /// @pre Called by the owner; each op not in flight, the header of the
     /// struct its `kind` names. File operations: the file attached to `q`,
     /// `size` <= FILE_IO_MAX, `offset` + `size` <= INT64_MAX, unbuffered
-    /// files aligned (checked in tracked builds)
+    /// files aligned (checked in tracked builds). Socket operations: the
+    /// socket attached to `q`, of the kind the operation needs (STREAM for
+    /// streams, CONNECT and ACCEPT; DATAGRAM for datagrams), piece counts
+    /// and datagram fields as for the try-now calls, at most one stream
+    /// send and one stream receive in flight per socket (checked in
+    /// tracked builds)
     OSPRIM_API status<async_io_submit_result> async_io_queue_submit(
         async_io_queue& q, async_io_op_header* const* ops, size_t count,
         size_t& submitted,

@@ -194,9 +194,11 @@ namespace osprim
     /// @brief Closes the socket. Never blocks: unsent TCP data keeps being
     /// sent in the background, and the connection closes normally.
     /// `abort` resets a TCP connection instead (the peer sees a reset, and
-    /// unsent data is dropped); ignored for UDP. Operations in flight on the
-    /// socket are cancelled. Close errors are not reported.
-    /// @pre Open, and no other thread using it
+    /// unsent data is dropped); ignored for UDP. Close errors are not
+    /// reported.
+    /// @pre Open, and no other thread using it; no completion queue
+    /// operation in flight on it (cancel and collect first; checked in
+    /// tracked builds)
     OSPRIM_API void socket_close(
         socket_handle s, bool abort,
         std::source_location loc = std::source_location::current()) noexcept;

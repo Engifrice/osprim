@@ -13,6 +13,13 @@
  *   (FILE_META_QUEUE): attaching twice, and submitting on a file attached
  *   to another queue (or none), are caught on every platform. The word
  *   stays after the queue is destroyed, as the attachment does on Windows.
+ * - Sockets get the same word (SOCKET_META_QUEUE), plus counts of their
+ *   queued operations in flight: submission checks that at most one stream
+ *   send and one stream receive are in flight, socket_close() that none
+ *   is. Counts are taken before the platform call and given back for the
+ *   operations it did not start; waits give back the ones they return.
+ * - An accepted socket is tracked by the wait that returns it, under the
+ *   location of the submission (kept in the accept's native area).
  *********************************************************************/
 #include "internal.hpp"
 
@@ -22,9 +29,138 @@ namespace osprim
   {
 #if OSPRIM_OS_WINDOWS || OSPRIM_OS_LINUX
 
-  #if OSPRIM_TRACKING
     namespace
     {
+      bool is_stream(socket_handle s) noexcept
+      {
+        return s.kind == socket_kind::SOCKET_KIND_STREAM;
+      }
+
+      /// @brief The preconditions of one operation that need no tracking.
+      void check_op(async_io_op_header& h) noexcept
+      {
+        using K = async_io_op_kind;
+        switch (h.kind)
+        {
+        case K::ASYNC_IO_OP_READ:
+        case K::ASYNC_IO_OP_WRITE:
+        {
+          const async_io_file_op& op = detail::async_io_file_op_of(h);
+          (void)op; // only read by OSPRIM_ASSERT, which may be compiled out
+          OSPRIM_ASSERT(
+              op.size <= FILE_IO_MAX,
+              "osprim::async_io_queue_submit: size above FILE_IO_MAX");
+          OSPRIM_ASSERT(
+              op.offset <= static_cast<uint64_t>(INT64_MAX) - op.size,
+              "osprim::async_io_queue_submit: offset + size above INT64_MAX");
+          OSPRIM_ASSERT(
+              op.buffer != nullptr || op.size == 0,
+              "osprim::async_io_queue_submit: null buffer");
+          return;
+        }
+        case K::ASYNC_IO_OP_SEND_STREAM:
+        {
+          const auto& op = detail::async_io_op_as<async_io_stream_send_op>(h);
+          (void)op; // only read by OSPRIM_ASSERT, which may be compiled out
+          OSPRIM_ASSERT(
+              is_stream(op.socket),
+              "osprim::async_io_queue_submit: stream send on a DATAGRAM socket");
+          OSPRIM_ASSERT(
+              op.count >= 1 && op.count <= SOCKET_GATHER_MAX,
+              "osprim::async_io_queue_submit: stream send of 0 or more than "
+              "SOCKET_GATHER_MAX buffers");
+          OSPRIM_ASSERT(
+              op.buffers != nullptr, "osprim::async_io_queue_submit: null buffers");
+          return;
+        }
+        case K::ASYNC_IO_OP_RECEIVE_STREAM:
+        {
+          const auto& op = detail::async_io_op_as<async_io_stream_receive_op>(h);
+          OSPRIM_ASSERT(
+              is_stream(op.socket),
+              "osprim::async_io_queue_submit: stream receive on a DATAGRAM socket");
+          OSPRIM_ASSERT(
+              op.count >= 1 && op.count <= SOCKET_GATHER_MAX,
+              "osprim::async_io_queue_submit: stream receive of 0 or more than "
+              "SOCKET_GATHER_MAX buffers");
+          OSPRIM_ASSERT(
+              op.buffers != nullptr, "osprim::async_io_queue_submit: null buffers");
+          uint64_t room = 0;
+          for (uint32_t i = 0; i < op.count && op.buffers != nullptr; ++i)
+            room += op.buffers[i].size;
+          OSPRIM_ASSERT(
+              room != 0,
+              "osprim::async_io_queue_submit: stream receive with no room (0 "
+              "bytes would read as the end of the stream)");
+          (void)room; // only read by OSPRIM_ASSERT, which may be compiled out
+          return;
+        }
+        case K::ASYNC_IO_OP_SEND_DATAGRAM:
+        {
+          const auto& op = detail::async_io_op_as<async_io_datagram_send_op>(h);
+          const datagram_send& r = op.datagram;
+          OSPRIM_ASSERT(
+              !is_stream(op.socket),
+              "osprim::async_io_queue_submit: datagram send on a STREAM socket");
+          OSPRIM_ASSERT(
+              r.buffer_count <= SOCKET_GATHER_MAX,
+              "osprim::async_io_queue_submit: more than SOCKET_GATHER_MAX buffers");
+          OSPRIM_ASSERT(
+              r.buffers != nullptr || r.buffer_count == 0,
+              "osprim::async_io_queue_submit: null buffers");
+          OSPRIM_ASSERT(
+              r.to.reserved == 0 && r.local.reserved == 0,
+              "osprim::async_io_queue_submit: reserved must be 0");
+          OSPRIM_ASSERT(r.ecn <= 3, "osprim::async_io_queue_submit: ecn above 3");
+          if (r.segment_size != 0)
+          {
+            uint64_t total = 0;
+            for (uint32_t b = 0; b < r.buffer_count; ++b)
+              total += r.buffers[b].size;
+            OSPRIM_ASSERT(
+                (total + r.segment_size - 1) / r.segment_size <= SOCKET_SEGMENTS_MAX,
+                "osprim::async_io_queue_submit: more than SOCKET_SEGMENTS_MAX "
+                "segments");
+            (void)total; // only read by OSPRIM_ASSERT, which may be compiled out
+          }
+          return;
+        }
+        case K::ASYNC_IO_OP_RECEIVE_DATAGRAM:
+        {
+          const auto& op = detail::async_io_op_as<async_io_datagram_receive_op>(h);
+          (void)op; // only read by OSPRIM_ASSERT, which may be compiled out
+          OSPRIM_ASSERT(
+              !is_stream(op.socket),
+              "osprim::async_io_queue_submit: datagram receive on a STREAM socket");
+          return;
+        }
+        case K::ASYNC_IO_OP_CONNECT:
+        {
+          const auto& op = detail::async_io_op_as<async_io_connect_op>(h);
+          (void)op; // only read by OSPRIM_ASSERT, which may be compiled out
+          OSPRIM_ASSERT(
+              is_stream(op.socket),
+              "osprim::async_io_queue_submit: connect on a DATAGRAM socket (use "
+              "socket_connect(), which never waits for UDP)");
+          OSPRIM_ASSERT(
+              op.peer.reserved == 0,
+              "osprim::async_io_queue_submit: reserved must be 0");
+          return;
+        }
+        case K::ASYNC_IO_OP_ACCEPT:
+        {
+          const auto& op = detail::async_io_op_as<async_io_accept_op>(h);
+          (void)op; // only read by OSPRIM_ASSERT, which may be compiled out
+          OSPRIM_ASSERT(
+              is_stream(op.listener),
+              "osprim::async_io_queue_submit: accept on a DATAGRAM socket");
+          return;
+        }
+        }
+        OSPRIM_ASSERT(false, "osprim::async_io_queue_submit: invalid kind");
+      }
+
+  #if OSPRIM_TRACKING
       /// @brief Checks that `file` is attached to the queue `id`.
       void check_attached(file_handle file, uint64_t id) noexcept
       {
@@ -39,8 +175,45 @@ namespace osprim
             attached == id,
             "osprim::async_io_queue_submit: file not attached to this queue");
       }
-    } // namespace
+
+      /// @brief Counts a socket operation in (`delta` 1, checking it
+      /// against queue `id`) or out (`delta` -1) of the socket's tracking
+      /// words.
+      void socket_count(async_io_op_header& h, int delta, uint64_t id) noexcept
+      {
+        const socket_handle s = detail::async_io_socket_of(h);
+        detail::track_meta m{};
+        if (!detail::track_get(
+                detail::SOCKET_TRACK_TYPE, detail::socket_key(s.native), &m))
+          return;
+        const bool send    = h.kind == async_io_op_kind::ASYNC_IO_OP_SEND_STREAM;
+        const bool receive = h.kind == async_io_op_kind::ASYNC_IO_OP_RECEIVE_STREAM;
+        if (delta > 0)
+        {
+          (void)id;
+          OSPRIM_ASSERT(
+              m.words[detail::SOCKET_META_QUEUE] == id,
+              "osprim::async_io_queue_submit: socket not attached to this queue");
+          OSPRIM_ASSERT(
+              !send || m.words[detail::SOCKET_META_STREAM_SENDS] == 0,
+              "osprim::async_io_queue_submit: a stream send is already in flight "
+              "on this socket");
+          OSPRIM_ASSERT(
+              !receive || m.words[detail::SOCKET_META_STREAM_RECEIVES] == 0,
+              "osprim::async_io_queue_submit: a stream receive is already in "
+              "flight on this socket");
+        }
+        const uint64_t d = static_cast<uint64_t>(static_cast<int64_t>(delta));
+        m.words[detail::SOCKET_META_IN_FLIGHT] += d;
+        if (send)
+          m.words[detail::SOCKET_META_STREAM_SENDS] += d;
+        if (receive)
+          m.words[detail::SOCKET_META_STREAM_RECEIVES] += d;
+        detail::track_set_meta(
+            detail::SOCKET_TRACK_TYPE, detail::socket_key(s.native), m);
+      }
   #endif
+    } // namespace
 
     status<async_io_queue_create_result> async_io_queue_create(
         const async_io_queue_desc& desc, async_io_queue& out,
@@ -92,11 +265,36 @@ namespace osprim
       return s;
     }
 
+    status<async_io_attach_result> async_io_queue_attach_socket(
+        async_io_queue& q, socket_handle socket, std::source_location loc) noexcept
+    {
+      (void)loc;
+  #if OSPRIM_TRACKING
+      detail::track_meta m{};
+      const bool tracked = detail::track_get(
+          detail::SOCKET_TRACK_TYPE, detail::socket_key(socket.native), &m);
+      OSPRIM_ASSERT(
+          !tracked || m.words[detail::SOCKET_META_QUEUE] == 0,
+          "osprim::async_io_queue_attach_socket: socket already attached to a "
+          "queue");
+  #endif
+      const status<async_io_attach_result> s =
+          detail::platform_async_io_attach_socket(q, socket);
+  #if OSPRIM_TRACKING
+      if (s.ok() && tracked)
+      {
+        m.words[detail::SOCKET_META_QUEUE] = detail::platform_async_io_id(q);
+        detail::track_set_meta(
+            detail::SOCKET_TRACK_TYPE, detail::socket_key(socket.native), m);
+      }
+  #endif
+      return s;
+    }
+
     status<async_io_submit_result> async_io_queue_submit(
         async_io_queue& q, async_io_op_header* const* ops, size_t count,
         size_t& submitted, std::source_location loc) noexcept
     {
-      (void)loc;
       OSPRIM_ASSERT(
           ops != nullptr || count == 0, "osprim::async_io_queue_submit: null ops");
   #if OSPRIM_TRACKING
@@ -105,31 +303,34 @@ namespace osprim
       for (size_t i = 0; i < count; ++i)
       {
         OSPRIM_ASSERT(ops[i] != nullptr, "osprim::async_io_queue_submit: null op");
-        OSPRIM_ASSERT(
-            ops[i]->kind == async_io_op_kind::ASYNC_IO_OP_READ
-                || ops[i]->kind == async_io_op_kind::ASYNC_IO_OP_WRITE,
-            "osprim::async_io_queue_submit: invalid kind");
-        const async_io_file_op* op = &detail::async_io_file_op_of(*ops[i]);
-        (void)
-            op; // only read by OSPRIM_ASSERT and tracking, which may be compiled out
-        OSPRIM_ASSERT(
-            op->size <= FILE_IO_MAX,
-            "osprim::async_io_queue_submit: size above FILE_IO_MAX");
-        OSPRIM_ASSERT(
-            op->offset <= static_cast<uint64_t>(INT64_MAX) - op->size,
-            "osprim::async_io_queue_submit: offset + size above INT64_MAX");
-        OSPRIM_ASSERT(
-            op->buffer != nullptr || op->size == 0,
-            "osprim::async_io_queue_submit: null buffer");
+        async_io_op_header& h = *ops[i];
+        check_op(h);
+        if (h.kind == async_io_op_kind::ASYNC_IO_OP_ACCEPT)
+          new (detail::async_io_op_as<async_io_accept_op>(h).native)
+              std::source_location(loc);
   #if OSPRIM_TRACKING
-        check_attached(op->file, id);
-        detail::file_check_io(
-            op->file, op->offset, op->buffer, op->size,
-            op->header.kind == async_io_op_kind::ASYNC_IO_OP_WRITE);
+        if (detail::async_io_is_socket_kind(h.kind))
+          socket_count(h, 1, id);
+        else
+        {
+          const async_io_file_op& op = detail::async_io_file_op_of(h);
+          check_attached(op.file, id);
+          detail::file_check_io(
+              op.file, op.offset, op.buffer, op.size,
+              h.kind == async_io_op_kind::ASYNC_IO_OP_WRITE);
+        }
   #endif
       }
       submitted = 0;
-      return detail::platform_async_io_submit(q, ops, count, &submitted);
+      const status<async_io_submit_result> s =
+          detail::platform_async_io_submit(q, ops, count, &submitted);
+  #if OSPRIM_TRACKING
+      // The operations not started are no longer counted
+      for (size_t i = submitted; i < count; ++i)
+        if (detail::async_io_is_socket_kind(ops[i]->kind))
+          socket_count(*ops[i], -1, id);
+  #endif
+      return s;
     }
 
     status<async_io_wait_result> async_io_queue_wait(
@@ -141,9 +342,24 @@ namespace osprim
           "osprim::async_io_queue_wait: min_count above capacity");
       OSPRIM_ASSERT(
           out != nullptr || capacity == 0, "osprim::async_io_queue_wait: null out");
-      count = 0;
-      return detail::platform_async_io_wait(
+      count                                = 0;
+      const status<async_io_wait_result> s = detail::platform_async_io_wait(
           q, out, capacity, min_count, deadline, &count);
+      for (size_t i = 0; i < count; ++i)
+      {
+        async_io_op_header& h = *out[i].op;
+        if (!detail::async_io_is_socket_kind(h.kind))
+          continue;
+  #if OSPRIM_TRACKING
+        socket_count(h, -1, 0);
+  #endif
+        if (h.kind == async_io_op_kind::ASYNC_IO_OP_ACCEPT && out[i].result.ok())
+          detail::track_open(
+              detail::SOCKET_TRACK_TYPE, detail::socket_key(out[i].accepted),
+              *detail::async_io_accept_loc(
+                  detail::async_io_op_as<async_io_accept_op>(h)));
+      }
+      return s;
     }
 
     void async_io_queue_cancel(async_io_queue& q, async_io_op_header& op) noexcept
@@ -184,6 +400,19 @@ namespace osprim
       (void)file;
       (void)loc;
       OSPRIM_ASSERT(false, "osprim::async_io_queue_attach: no queue can exist");
+      return {
+          async_io_attach_result::ASYNC_IO_ATTACH_SYSTEM_ERROR,
+          native_error_kind::NATIVE_ERROR_NONE, 0};
+    }
+
+    status<async_io_attach_result> async_io_queue_attach_socket(
+        async_io_queue& q, socket_handle socket, std::source_location loc) noexcept
+    {
+      (void)q;
+      (void)socket;
+      (void)loc;
+      OSPRIM_ASSERT(
+          false, "osprim::async_io_queue_attach_socket: no queue can exist");
       return {
           async_io_attach_result::ASYNC_IO_ATTACH_SYSTEM_ERROR,
           native_error_kind::NATIVE_ERROR_NONE, 0};

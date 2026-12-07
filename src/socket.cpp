@@ -50,6 +50,15 @@ namespace osprim
 
     void socket_close(socket_handle s, bool abort, std::source_location loc) noexcept
     {
+#if OSPRIM_TRACKING
+      detail::track_meta m{};
+      if (detail::track_get(
+              detail::SOCKET_TRACK_TYPE, detail::socket_key(s.native), &m))
+        OSPRIM_ASSERT(
+            m.words[detail::SOCKET_META_IN_FLIGHT] == 0,
+            "osprim::socket_close: queued operations still in flight (cancel "
+            "them and collect their completions first)");
+#endif
       detail::track_close(
           detail::SOCKET_TRACK_TYPE, detail::socket_key(s.native), loc);
       detail::platform_socket_close(s, abort && is_stream(s));

@@ -83,6 +83,7 @@ add_library(osprim ${_osprim_library_type}
   src/internal.hpp
   src/win32.hpp
   src/socket_address.hpp
+  src/socket_native.hpp
   src/async_io.cpp
   src/base.cpp
   src/clock.cpp

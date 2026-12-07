@@ -49,6 +49,7 @@
 #endif
 
 #include "socket_address.hpp"
+#include "socket_native.hpp"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -192,17 +193,10 @@ namespace osprim
       }
 #endif
 
-      /// @brief Control data of one record (aligned for cmsghdr). Receive:
-      /// packet info (IPv6 is the largest), the traffic class, a timestamp
-      /// and the segment size. Send: packet info, the traffic class and the
-      /// segment size.
       template<size_t N>
-      struct control_room
-      {
-        alignas(cmsghdr) unsigned char bytes[N];
-      };
-      using receive_control = control_room<160>;
-      using send_control    = control_room<96>;
+      using control_room    = detail::socket_control_room<N>;
+      using receive_control = detail::socket_receive_control;
+      using send_control    = detail::socket_send_control;
 
       /// @brief True if the IPv4-level options and control messages apply
       /// to IPv4 traffic of a socket of family `f`.
@@ -437,10 +431,10 @@ namespace osprim
       /// of bytes copied.
       void finish_receive(
           msghdr& m, const detail::native_address& address, size_t size,
-          receive_clock* now, datagram_receive* r) noexcept
+          receive_clock* now, datagram_receive* r, bool truncated = false) noexcept
       {
         r->size            = static_cast<uint32_t>(size);
-        r->truncated       = (m.msg_flags & MSG_TRUNC) != 0;
+        r->truncated       = truncated || (m.msg_flags & MSG_TRUNC) != 0;
         r->present         = datagram_extra::DATAGRAM_EXTRA_NONE;
         r->ecn             = 0;
         r->local           = ip_endpoint{};
@@ -1318,6 +1312,33 @@ namespace osprim
         }
         *received = done;
         return {};
+      }
+
+      /*****************************/
+      /* SHARED WITH ASYNC I/O     */
+      /*****************************/
+
+      void socket_datagram_send_header(
+          msghdr& m, const datagram_send& r, socket_family f,
+          native_address* address, iovec* pieces,
+          socket_send_control* control) noexcept
+      {
+        fill_send(m, r, f, address, pieces, control);
+      }
+
+      void socket_datagram_receive_header(
+          msghdr& m, const datagram_receive& r, native_address* address,
+          iovec* piece, socket_receive_control* control) noexcept
+      {
+        fill_receive(m, r, address, piece, control);
+      }
+
+      void socket_datagram_receive_finish(
+          msghdr& m, const native_address& address, size_t size, bool truncated,
+          datagram_receive* r) noexcept
+      {
+        receive_clock now;
+        finish_receive(m, address, size, &now, r, truncated);
       }
     } // namespace detail
   } // namespace v0_1
