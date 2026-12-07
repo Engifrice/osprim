@@ -20,6 +20,7 @@
 #include <osprim/power.hpp>
 #include <osprim/region.hpp>
 #include <osprim/socket.hpp>
+#include <osprim/socket_ready.hpp>
 #include <osprim/thread.hpp>
 #include <osprim/topology.hpp>
 #include <osprim/wait.hpp>
@@ -976,6 +977,45 @@ namespace osprim
       /// @brief Records converted per batch of native calls: the native
       /// bookkeeping lives on the stack, in chunks of this many records.
       inline constexpr size_t SOCKET_BATCH_CHUNK = 64;
+
+      /*****************************/
+      /* READINESS QUEUES          */
+      /*****************************/
+
+      inline constexpr const char* SOCKET_READY_QUEUE_TRACK_TYPE = "socket_ready_queue";
+
+      /// @brief The backend state stored in a queue's native bytes.
+      template<class T>
+      T* socket_ready_state(socket_ready_queue& q) noexcept
+      {
+        static_assert(sizeof(T) <= SOCKET_READY_QUEUE_NATIVE_SIZE);
+        static_assert(alignof(T) <= 8);
+        return std::launder(reinterpret_cast<T*>(q.native));
+      }
+
+  #if OSPRIM_OS_LINUX || OSPRIM_OS_ANDROID || OSPRIM_OS_APPLE
+      // Implemented by socket_ready_linux.cpp (epoll) and
+      // socket_ready_apple.cpp (kqueue). Arguments are validated by
+      // socket_ready.cpp.
+
+      /// @param id The queue's tracking key, kept in its state
+      status<socket_ready_queue_create_result> platform_socket_ready_create(
+          uint64_t id, socket_ready_queue& q) noexcept;
+      void platform_socket_ready_destroy(socket_ready_queue& q) noexcept;
+      /// @brief The id given to platform_socket_ready_create().
+      uint64_t platform_socket_ready_id(socket_ready_queue& q) noexcept;
+      status<socket_ready_watch_result> platform_socket_ready_watch(
+          socket_ready_queue& q, const socket_ready_watch* watches, size_t count,
+          size_t* watched) noexcept;
+      status<socket_ready_unwatch_result> platform_socket_ready_unwatch(
+          socket_ready_queue& q, const socket_handle* sockets, size_t count,
+          size_t* unwatched) noexcept;
+      /// @pre `capacity` >= 1
+      status<socket_ready_wait_result> platform_socket_ready_wait(
+          socket_ready_queue& q, socket_ready_event* events, size_t capacity,
+          awake_instant deadline, size_t* count) noexcept;
+      void platform_socket_ready_wake(socket_ready_queue& q) noexcept;
+  #endif
 
       /*****************************/
       /* WAIT                      */
