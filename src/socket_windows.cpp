@@ -7,7 +7,8 @@
  *   (and WSA_FLAG_REGISTERED_IO on request), then FIONBIO. IPV6_V6ONLY is
  *   always set explicitly (the Windows default is IPv6 only). TCP sockets
  *   get SO_EXCLUSIVEADDRUSE; UDP sockets get SIO_UDP_CONNRESET and
- *   SIO_UDP_NETRESET turned off.
+ *   SIO_UDP_NETRESET turned off. Registered I/O sockets refuse FIONBIO
+ *   and SIO_UDP_NETRESET (WSAEOPNOTSUPP): both are skipped for them.
  * - close: SO_LINGER {1, 0} first to abort (reset) a connection.
  * - getsockname on a socket that is not bound fails with WSAEINVAL.
  * - dont_fragment: IP_DONTFRAGMENT and IPV6_DONTFRAG (dual-stack sockets
@@ -130,8 +131,11 @@ namespace osprim
       /// @return 0 on success, else the error
       int setup(SOCKET s, const socket_desc& desc) noexcept
       {
+        // Registered I/O sockets refuse FIONBIO and SIO_UDP_NETRESET
+        // (WSAEOPNOTSUPP): RIO requests never block anyway
+        const bool rio      = desc.registered_io;
         u_long non_blocking = 1;
-        if (::ioctlsocket(s, FIONBIO, &non_blocking) != 0)
+        if (!rio && ::ioctlsocket(s, FIONBIO, &non_blocking) != 0)
           return ::WSAGetLastError();
         if (desc.family != socket_family::SOCKET_FAMILY_IPV4_ONLY
             && !set_int(
@@ -143,7 +147,9 @@ namespace osprim
           if (!set_int(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1))
             return ::WSAGetLastError();
         }
-        else if (!ioctl_off(s, SIO_UDP_CONNRESET) || !ioctl_off(s, SIO_UDP_NETRESET))
+        else if (
+            !ioctl_off(s, SIO_UDP_CONNRESET)
+            || (!rio && !ioctl_off(s, SIO_UDP_NETRESET)))
           return ::WSAGetLastError();
         return 0;
       }

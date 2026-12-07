@@ -25,7 +25,8 @@
  *   that addresses are converted without asking the OS. It is trivially
  *   copyable; copies name the same socket. The library keeps no state for
  *   it outside handle tracking.
- * - Every socket is opened non-blocking and is never inherited by child
+ * - Every socket is opened non-blocking (except registered I/O sockets,
+ *   see socket_desc::registered_io) and is never inherited by child
  *   processes (Apple has no atomic close-on-exec for sockets: a fork in
  *   another thread between the two calls can still inherit it).
  * - Any number of threads may use the same socket at once. Closing a
@@ -148,7 +149,9 @@ namespace osprim
       socket_kind kind     = socket_kind::SOCKET_KIND_DATAGRAM;
       socket_family family = socket_family::SOCKET_FAMILY_IPV6_DUAL;
       /// @brief Windows Registered I/O (WSA_FLAG_REGISTERED_IO). Refused
-      /// elsewhere (UNSUPPORTED).
+      /// elsewhere (UNSUPPORTED). Windows refuses non-blocking mode and
+      /// SIO_UDP_NETRESET on these sockets, so they get neither: use them
+      /// through Registered I/O requests only, which never block.
       bool registered_io = false;
     };
 
