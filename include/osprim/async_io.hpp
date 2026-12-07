@@ -16,6 +16,9 @@
  * | Collect finished operations, with a deadline  | async_io_queue_wait()          |
  * | Stop an operation early                       | async_io_queue_cancel()        |
  * | Wake the queue's owner from another thread    | async_io_queue_wake()          |
+ * | Let the kernel pick receive buffers (Linux)   | async_io_pool_create(),        |
+ * |                                               | async_io_pool_provide()        |
+ * | Read a datagram out of a pool buffer          | async_io_pool_datagram()       |
  *
  * osprim offers asynchronous I/O only where the kernel performs it, and
  * never emulates it with threads.
@@ -53,7 +56,9 @@
  * - Every submitted operation completes exactly once, through
  *   async_io_queue_wait(), which returns one async_io_completion per
  *   finished operation (its result and byte count): success, failure and
- *   cancellation alike. Even an operation that fails or finishes during
+ *   cancellation alike. A multishot receive completes several times: each
+ *   completion but its last has `more` set, and the operation stays in
+ *   flight until the last. Even an operation that fails or finishes during
  *   submission arrives this way. The operation struct is not written,
  *   except a datagram receive's `datagram` (the sender and the extras,
  *   too large for every completion).
@@ -77,6 +82,13 @@
  *   them and collect their completions first. Linux keeps them running
  *   after the socket is closed (io_uring holds its own reference).
  *   Checked in tracked builds.
+ * - Buffer pools (Linux 6.0+, see ASYNC_IO_POOL_AVAILABLE): the caller
+ *   gives the kernel buffers up front; a pooled receive takes one only
+ *   when data arrives, and its completion names it (`buffer_id`). The
+ *   buffer is the caller's until async_io_pool_provide() gives it back.
+ *   A multishot receive completes once per arrival (`more`) until it
+ *   stops: an error, an empty pool, a cancellation, the end of the stream,
+ *   or a full completion ring (its last completion may still carry data).
  * - Buffered and unbuffered files both work. Unbuffered files follow
  *   file_unbuffered_alignment() as for file_read_at() (checked in tracked
  *   builds at submission), and are the most predictable: reads and writes
@@ -123,6 +135,11 @@ namespace osprim
     inline constexpr bool ASYNC_IO_AVAILABLE =
         OSPRIM_OS_WINDOWS != 0 || OSPRIM_OS_LINUX != 0;
 
+    /// @brief True where buffer pools may exist (Linux). Elsewhere
+    /// async_io_pool_create() returns UNSUPPORTED without a system call; on
+    /// Linux it also does on kernels before 6.0.
+    inline constexpr bool ASYNC_IO_POOL_AVAILABLE = OSPRIM_OS_LINUX != 0;
+
     /*****************************/
     /* STORAGE SIZES             */
     /*****************************/
@@ -145,6 +162,10 @@ namespace osprim
     /// @brief Bytes of backend storage in an accept: the tracking
     /// location, the new socket and AcceptEx's address buffer.
     inline constexpr size_t ASYNC_IO_ACCEPT_NATIVE_SIZE = 120;
+    /// @brief No pools on Windows: minimal storage.
+    inline constexpr size_t ASYNC_IO_POOL_DATAGRAM_RECEIVE_NATIVE_SIZE = 8;
+    /// @brief No pools on Windows: minimal storage.
+    inline constexpr size_t ASYNC_IO_POOL_NATIVE_SIZE = 8;
 #elif OSPRIM_OS_LINUX
     /// @brief Bytes of backend storage in an operation header: the result
     /// of an operation refused before reaching the kernel (io_uring keeps
@@ -166,6 +187,13 @@ namespace osprim
     /// @brief Bytes of backend storage in an accept: the tracking
     /// location and the peer address.
     inline constexpr size_t ASYNC_IO_ACCEPT_NATIVE_SIZE = 56;
+    /// @brief Bytes of backend storage in a pooled datagram receive: the
+    /// msghdr and the address and control room it names (the kernel sizes
+    /// the areas inside each buffer from them).
+    inline constexpr size_t ASYNC_IO_POOL_DATAGRAM_RECEIVE_NATIVE_SIZE = 248;
+    /// @brief Bytes of backend storage in an async_io_pool: its queue, the
+    /// ring, the kernel's group id, the mask and the tail.
+    inline constexpr size_t ASYNC_IO_POOL_NATIVE_SIZE = 32;
 #else
     /// @brief No backend: minimal storage.
     inline constexpr size_t ASYNC_IO_OP_NATIVE_SIZE = 8;
@@ -179,6 +207,10 @@ namespace osprim
     inline constexpr size_t ASYNC_IO_DATAGRAM_RECEIVE_NATIVE_SIZE = 8;
     /// @brief No backend: minimal storage.
     inline constexpr size_t ASYNC_IO_ACCEPT_NATIVE_SIZE = 8;
+    /// @brief No backend: minimal storage.
+    inline constexpr size_t ASYNC_IO_POOL_DATAGRAM_RECEIVE_NATIVE_SIZE = 8;
+    /// @brief No backend: minimal storage.
+    inline constexpr size_t ASYNC_IO_POOL_NATIVE_SIZE = 8;
 #endif
 
     /*****************************/
@@ -265,20 +297,116 @@ namespace osprim
         std::source_location loc = std::source_location::current()) noexcept;
 
     /*****************************/
+    /* BUFFER POOLS (LINUX)      */
+    /*****************************/
+
+    /// @brief Room a pooled datagram takes at the start of its buffer,
+    /// before the payload: the kernel's header (16 bytes), the address area
+    /// (32) and the control data area (160). A buffer used by datagram
+    /// receives must be larger, and 8-byte aligned.
+    inline constexpr uint32_t ASYNC_IO_POOL_DATAGRAM_OVERHEAD = 208;
+
+    /// @brief Most entries in a pool's ring (the kernel's limit).
+    inline constexpr uint32_t ASYNC_IO_POOL_ENTRIES_MAX = 32768;
+
+    /// @brief A buffer pool (an io_uring provided buffer ring), owned by the
+    /// caller. Holds no valid value until a successful
+    /// async_io_pool_create(). Must not be copied or moved until
+    /// async_io_pool_destroy(): operations keep a pointer to it.
+    struct async_io_pool
+    {
+      alignas(8) unsigned char native[ASYNC_IO_POOL_NATIVE_SIZE];
+    };
+
+    /// @brief Parameters of async_io_pool_create().
+    struct async_io_pool_desc
+    {
+      /// @brief The ring shared with the kernel: `entries` * 16 bytes,
+      /// aligned to region_granularity() (the page size on Linux). The
+      /// caller's memory, used by the kernel until async_io_pool_destroy().
+      void* ring_memory = nullptr;
+      /// @brief Ring entries: a power of two, 1 to ASYNC_IO_POOL_ENTRIES_MAX.
+      /// At most this many buffers sit in the ring at once.
+      uint32_t entries = 0;
+    };
+
+    /// @brief Result of async_io_pool_create().
+    enum class async_io_pool_create_result : uint8_t
+    {
+      ASYNC_IO_POOL_CREATE_OK,
+      ASYNC_IO_POOL_CREATE_UNSUPPORTED, ///< Not Linux (no system call made), or a kernel before 6.0
+      ASYNC_IO_POOL_CREATE_OUT_OF_MEMORY, ///< The kernel could not pin the ring's pages
+      ASYNC_IO_POOL_CREATE_SYSTEM_ERROR, ///< Any other refusal (see native_code)
+    };
+
+    /// @brief Creates an empty pool for the receives of `q`.
+    /// @pre Called by the owner of `q`; `desc` as documented
+    OSPRIM_API status<async_io_pool_create_result> async_io_pool_create(
+        async_io_queue& q, const async_io_pool_desc& desc, async_io_pool& out,
+        std::source_location loc = std::source_location::current()) noexcept;
+
+    /// @brief Destroys the pool. Buffers still in its ring go back to the
+    /// caller.
+    /// @pre Called by the owner of its queue, before destroying the queue;
+    /// no operation using the pool in flight (both checked in tracked
+    /// builds)
+    OSPRIM_API void async_io_pool_destroy(
+        async_io_pool& pool,
+        std::source_location loc = std::source_location::current()) noexcept;
+
+    /// @brief One buffer given to a pool.
+    struct async_io_pool_buffer
+    {
+      /// @brief Where the kernel writes. 8-byte aligned for datagrams.
+      void* address;
+      /// @brief Bytes of room; above ASYNC_IO_POOL_DATAGRAM_OVERHEAD for
+      /// datagrams.
+      uint32_t size;
+      /// @brief Returned in the completion's `buffer_id`. Chosen by the
+      /// caller; a buffer may come back under its id at another address.
+      uint16_t id;
+    };
+
+    /// @brief Puts buffers in the pool's ring, without a system call. Used
+    /// to fill a pool and to give buffers back after their completions.
+    /// The buffers belong to the kernel until a completion names them.
+    /// @pre Called by the owner of the pool's queue; at most `entries`
+    /// buffers in the ring at once (the kernel does not report how many it
+    /// took, so this is not checked)
+    OSPRIM_API void async_io_pool_provide(
+        async_io_pool& pool, const async_io_pool_buffer* buffers,
+        size_t count) noexcept;
+
+    /// @brief Decodes the datagram a pooled datagram receive put in a
+    /// buffer: fills `out` as socket_receive_datagrams() does (`buffer` and
+    /// `capacity` are left alone; `size` is the stored payload, `truncated`
+    /// tells that the datagram was larger).
+    /// @param buffer The start of the buffer the completion's `buffer_id`
+    /// names
+    /// @param transferred The completion's `transferred`
+    /// @return The payload, `out.size` bytes
+    /// @pre A RECEIVE_DATAGRAM_POOL completion that was OK, its buffer not
+    /// given back yet
+    OSPRIM_API const void* async_io_pool_datagram(
+        const void* buffer, uint32_t transferred, datagram_receive& out) noexcept;
+
+    /*****************************/
     /* OPERATIONS                */
     /*****************************/
 
     /// @brief What an operation does, and so which struct holds it.
     enum class async_io_op_kind : uint8_t
     {
-      ASYNC_IO_OP_READ,             ///< async_io_file_op
-      ASYNC_IO_OP_WRITE,            ///< async_io_file_op
-      ASYNC_IO_OP_SEND_STREAM,      ///< async_io_stream_send_op
-      ASYNC_IO_OP_RECEIVE_STREAM,   ///< async_io_stream_receive_op
-      ASYNC_IO_OP_SEND_DATAGRAM,    ///< async_io_datagram_send_op
-      ASYNC_IO_OP_RECEIVE_DATAGRAM, ///< async_io_datagram_receive_op
-      ASYNC_IO_OP_CONNECT,          ///< async_io_connect_op
-      ASYNC_IO_OP_ACCEPT,           ///< async_io_accept_op
+      ASYNC_IO_OP_READ,                  ///< async_io_file_op
+      ASYNC_IO_OP_WRITE,                 ///< async_io_file_op
+      ASYNC_IO_OP_SEND_STREAM,           ///< async_io_stream_send_op
+      ASYNC_IO_OP_RECEIVE_STREAM,        ///< async_io_stream_receive_op
+      ASYNC_IO_OP_SEND_DATAGRAM,         ///< async_io_datagram_send_op
+      ASYNC_IO_OP_RECEIVE_DATAGRAM,      ///< async_io_datagram_receive_op
+      ASYNC_IO_OP_CONNECT,               ///< async_io_connect_op
+      ASYNC_IO_OP_ACCEPT,                ///< async_io_accept_op
+      ASYNC_IO_OP_RECEIVE_STREAM_POOL,   ///< async_io_pool_stream_receive_op
+      ASYNC_IO_OP_RECEIVE_DATAGRAM_POOL, ///< async_io_pool_datagram_receive_op
     };
 
     /// @brief The first member of every operation struct. The caller sets
@@ -408,6 +536,43 @@ namespace osprim
       alignas(8) unsigned char native[ASYNC_IO_ACCEPT_NATIVE_SIZE];
     };
 
+    /// @brief A receive on a connected TCP socket into a buffer the kernel
+    /// takes from a pool when data arrives. Each completion that carries
+    /// data names its buffer (`buffer_id`, data from its start); the end of
+    /// the stream is OK with 0 bytes and no buffer.
+    struct async_io_pool_stream_receive_op
+    {
+      /// @brief `kind` is ASYNC_IO_OP_RECEIVE_STREAM_POOL.
+      async_io_op_header header;
+      /// @brief A connected STREAM socket attached to the queue.
+      socket_handle socket;
+      /// @brief A pool of the same queue.
+      async_io_pool* pool;
+      /// @brief Keep receiving: one completion per arrival (`more`) until
+      /// the operation stops. Counts as the socket's one stream receive
+      /// while it runs.
+      bool multishot;
+    };
+
+    /// @brief Datagram receives into buffers the kernel takes from a pool:
+    /// always multishot, one completion per datagram (`more`) until the
+    /// operation stops. Each completion that is OK names its buffer; read
+    /// it with async_io_pool_datagram() (`transferred` counts the overhead
+    /// too).
+    struct async_io_pool_datagram_receive_op
+    {
+      /// @brief `kind` is ASYNC_IO_OP_RECEIVE_DATAGRAM_POOL.
+      async_io_op_header header;
+      /// @brief A DATAGRAM socket attached to the queue.
+      socket_handle socket;
+      /// @brief Backend storage, owned by the library while in flight.
+      /// Before `pool`: its alignment then needs no padding.
+      alignas(8) unsigned char native[ASYNC_IO_POOL_DATAGRAM_RECEIVE_NATIVE_SIZE];
+      /// @brief A pool of the same queue, whose buffers are 8-byte aligned
+      /// and larger than ASYNC_IO_POOL_DATAGRAM_OVERHEAD.
+      async_io_pool* pool;
+    };
+
     /// @brief How an operation ended. Each value says which kinds produce it.
     enum class async_io_result : uint8_t
     {
@@ -429,24 +594,29 @@ namespace osprim
       ASYNC_IO_SEGMENTATION_UNAVAILABLE, ///< SEND_DATAGRAM: `segment_size` set and this OS, route or card cannot cut it
       ASYNC_IO_NO_RESOURCES, ///< SEND_DATAGRAM, ACCEPT: the OS ran out of buffers or memory
       ASYNC_IO_TOO_MANY_OPEN, ///< ACCEPT: the process or system limit on open handles
+      ASYNC_IO_POOL_EMPTY, ///< RECEIVE_STREAM_POOL, RECEIVE_DATAGRAM_POOL: no buffer was in the pool (give buffers back, then submit again)
     };
 
     /// @brief One finished operation, as async_io_queue_wait() returns it.
     struct async_io_completion
     {
       /// @brief The operation: the struct its `kind` names starts here.
-      /// It is no longer in flight and belongs to the caller again.
+      /// It is no longer in flight and belongs to the caller again, unless
+      /// `more` is set.
       async_io_op_header* op;
       status<async_io_result> result;
       /// @brief Bytes transferred (0 for CONNECT and ACCEPT).
       uint32_t transferred;
       /// @brief The accepted socket (ACCEPT completing OK only).
       native_socket_t accepted;
-      /// @brief The buffer the kernel picked (operations using a buffer
-      /// pool only).
+      /// @brief The pool buffer holding the data: pooled receives
+      /// completing OK with `transferred` > 0 only (the caller's until
+      /// async_io_pool_provide() gives it back); 0 otherwise.
       uint16_t buffer_id;
       /// @brief The operation keeps running and will complete again
-      /// (multishot operations only).
+      /// (multishot receives only): it is still in flight and still the
+      /// library's. False on its last completion, whatever the result: it
+      /// is the caller's again (submit it again to keep receiving).
       bool more;
     };
 
@@ -477,8 +647,9 @@ namespace osprim
     /// socket attached to `q`, of the kind the operation needs (STREAM for
     /// streams, CONNECT and ACCEPT; DATAGRAM for datagrams), piece counts
     /// and datagram fields as for the try-now calls, at most one stream
-    /// send and one stream receive in flight per socket (checked in
-    /// tracked builds)
+    /// send and one stream receive (pooled or not) in flight per socket
+    /// (checked in tracked builds). Pooled receives: a pool of `q` (checked
+    /// in tracked builds)
     OSPRIM_API status<async_io_submit_result> async_io_queue_submit(
         async_io_queue& q, async_io_op_header* const* ops, size_t count,
         size_t& submitted,
@@ -522,8 +693,9 @@ namespace osprim
 
     /// @brief Asks the kernel to stop `op` (CancelIoEx,
     /// IORING_OP_ASYNC_CANCEL). Best effort: `op` still completes exactly
-    /// once, CANCELED or with its real result if it finished first.
-    /// Linux: the request is batched and reaches the kernel with the next
+    /// once, CANCELED or with its real result if it finished first. A
+    /// multishot receive ends with a completion without `more` (completions
+    /// already queued come first). Linux: the request is batched and reaches the kernel with the next
     /// async_io_queue_submit() or async_io_queue_wait().
     /// @pre Called by the owner; `op` in flight on `q`, and not cancelled
     /// already

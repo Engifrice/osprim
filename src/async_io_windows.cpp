@@ -290,6 +290,9 @@ namespace osprim
           if (e == WSAENOBUFS)
             return fail(R::ASYNC_IO_NO_RESOURCES, e);
           break;
+        case K::ASYNC_IO_OP_RECEIVE_STREAM_POOL:
+        case K::ASYNC_IO_OP_RECEIVE_DATAGRAM_POOL:
+          break; // no pool exists on Windows: never submitted
         }
         return fail(R::ASYNC_IO_SYSTEM_ERROR, e);
       }
@@ -583,6 +586,9 @@ namespace osprim
           }
           return e;
         }
+        case K::ASYNC_IO_OP_RECEIVE_STREAM_POOL:
+        case K::ASYNC_IO_OP_RECEIVE_DATAGRAM_POOL:
+          break; // no pool exists on Windows: never submitted
         }
         return ERROR_INVALID_PARAMETER;
       }

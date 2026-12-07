@@ -813,7 +813,11 @@ namespace osprim
             && offsetof(async_io_stream_send_op, socket)
                    == offsetof(async_io_connect_op, socket)
             && offsetof(async_io_stream_send_op, socket)
-                   == offsetof(async_io_accept_op, listener));
+                   == offsetof(async_io_accept_op, listener)
+            && offsetof(async_io_stream_send_op, socket)
+                   == offsetof(async_io_pool_stream_receive_op, socket)
+            && offsetof(async_io_stream_send_op, socket)
+                   == offsetof(async_io_pool_datagram_receive_op, socket));
         return async_io_op_as<async_io_stream_send_op>(op).socket;
       }
 
@@ -835,6 +839,35 @@ namespace osprim
       /// @brief The result of an operation osprim refuses before any system
       /// call (WRONG_FAMILY), else ASYNC_IO_OK.
       inline async_io_result async_io_rejection(async_io_op_header& op) noexcept;
+
+      /// @brief Whether `kind` takes its buffers from a pool.
+      inline bool async_io_is_pool_kind(async_io_op_kind kind) noexcept
+      {
+        return kind == async_io_op_kind::ASYNC_IO_OP_RECEIVE_STREAM_POOL
+               || kind == async_io_op_kind::ASYNC_IO_OP_RECEIVE_DATAGRAM_POOL;
+      }
+
+      /// @brief The pool of a pooled receive.
+      /// @pre async_io_is_pool_kind(op.kind)
+      inline async_io_pool* async_io_pool_of(async_io_op_header& op) noexcept
+      {
+        if (op.kind == async_io_op_kind::ASYNC_IO_OP_RECEIVE_STREAM_POOL)
+          return async_io_op_as<async_io_pool_stream_receive_op>(op).pool;
+        return async_io_op_as<async_io_pool_datagram_receive_op>(op).pool;
+      }
+
+      /// @brief A pool is tracked under its address (it must not move).
+      inline constexpr const char* ASYNC_IO_POOL_TRACK_TYPE = "async_io_pool";
+      inline uint64_t async_io_pool_key(const async_io_pool& pool) noexcept
+      {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&pool));
+      }
+      /// @brief Index of the tracking words of a pool: its queue's id, and
+      /// its operations in flight.
+      inline constexpr size_t POOL_META_QUEUE     = 0;
+      inline constexpr size_t POOL_META_IN_FLIGHT = 1;
+      /// @brief Index of the tracking word of a queue counting its pools.
+      inline constexpr size_t QUEUE_META_POOLS = 0;
 
 #if OSPRIM_OS_WINDOWS || OSPRIM_OS_LINUX
       // Implemented by the platform source (async_io_windows.cpp,
@@ -861,6 +894,21 @@ namespace osprim
       void platform_async_io_cancel(
           async_io_queue& q, async_io_op_header& op) noexcept;
       void platform_async_io_wake(async_io_queue& q) noexcept;
+#endif
+
+#if OSPRIM_OS_LINUX
+      // Buffer pools: implemented by async_io_linux.cpp only (no other
+      // platform has them). Arguments are validated by async_io.cpp.
+
+      status<async_io_pool_create_result> platform_async_io_pool_create(
+          async_io_queue& q, const async_io_pool_desc& desc,
+          async_io_pool& out) noexcept;
+      void platform_async_io_pool_destroy(async_io_pool& pool) noexcept;
+      void platform_async_io_pool_provide(
+          async_io_pool& pool, const async_io_pool_buffer* buffers,
+          size_t count) noexcept;
+      const void* platform_async_io_pool_datagram(
+          const void* buffer, uint32_t transferred, datagram_receive& out) noexcept;
 #endif
 
       /*****************************/

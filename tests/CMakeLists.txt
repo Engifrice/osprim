@@ -79,6 +79,7 @@ add_executable(osprim_tests
   files.hpp
   user_config.hpp
   test_async_io.cpp
+  test_async_io_pool.cpp
   test_async_io_socket.cpp
   test_base.cpp
   test_clock.cpp

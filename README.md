@@ -256,6 +256,8 @@ A `file_handle` is the native handle: no state outside handle tracking, free to 
 | Collect finished operations, with a deadline     | `async_io_queue_wait()`   |
 | Stop an operation early                          | `async_io_queue_cancel()` |
 | Wake the queue's owner from another thread       | `async_io_queue_wake()`   |
+| Let the kernel pick receive buffers (Linux 6.0+) | `async_io_pool_create()`, `async_io_pool_provide()` |
+| Read a datagram out of a pool buffer             | `async_io_pool_datagram()` |
 
 **Only where the kernel does it.** osprim never emulates asynchronous I/O with threads: where it is missing, the engine runs `file_read_at()` / `file_write_at()` on threads it owns, with its own policy. Every function is declared on every platform, so `if constexpr (osprim::ASYNC_IO_AVAILABLE)` compiles everywhere.
 
@@ -268,7 +270,8 @@ A `file_handle` is the native handle: no state outside handle tracking, free to 
 - **Caller-owned:** the queue and every operation belong to the caller; the library never allocates. Each kind of operation has its own struct starting with an `async_io_op_header` (kind, user value, backend storage): `async_io_file_op` adds file, offset, buffer and size; the socket structs add the socket and the fields of the matching try-now call (stream send and receive, datagram send and receive, connect, accept). Submission takes headers, so files and sockets mix in one batch. An operation and its buffers stay valid and unmoved from submission until a wait returns its completion; arrays of pieces are read during submission only.
 - **Completions:** `async_io_queue_wait()` fills `async_io_completion` records (the operation, its `async_io_result`, the bytes transferred, an accepted socket), like `OVERLAPPED_ENTRY` and io_uring CQEs. The operation structs are not written, except a datagram receive's `datagram` (sender and extras) and an accept's `peer`.
 - **Sockets:** one datagram per operation (a batch is several operations in one submission); at most one stream send and one stream receive in flight per socket; a queued send may finish short (submit the rest after its completion). Close a socket only with none of its operations in flight: Linux keeps them running after a close. An address that does not suit the socket's family completes with `WRONG_FAMILY` without a system call.
-- **Every operation completes exactly once, through the queue:** success, failure, cancellation. Cancellation is best effort: the operation ends `CANCELED` or with its real result.
+- **Every operation completes exactly once, through the queue:** success, failure, cancellation. Cancellation is best effort: the operation ends `CANCELED` or with its real result. A multishot receive completes once per arrival: every completion but its last has `more` set, and the operation stays in flight until the last.
+- **Buffer pools (Linux 6.0+, `ASYNC_IO_POOL_AVAILABLE`):** the caller gives the kernel buffers up front (`async_io_pool_provide()`: `{address, size, id}`, no system call); a pooled receive takes one only when data arrives, and its completion names it (`buffer_id`) until the caller gives it back. Many idle connections then share a few buffers. Pooled stream receives may be multishot; pooled datagram receives always are (the kernel writes the sender and the extras into the buffer, before the payload: `async_io_pool_datagram()` reads them, `ASYNC_IO_POOL_DATAGRAM_OVERHEAD` bytes). A multishot receive stops on an error, an empty pool (`POOL_EMPTY`), a cancellation, the end of the stream or a full completion ring; its last completion may still carry data. Elsewhere, and on older kernels, creating a pool returns `UNSUPPORTED`.
 - **One owner thread** submits, waits, cancels and attaches; `async_io_queue_wake()` is the only call for other threads. Wakes coalesce and are never lost: a wake sent while the owner is not waiting makes its next wait return at once.
 - **Capacity** bounds the operations in flight, on every platform. Submission stops there (`submitted` < `count`).
 - **Attaching is permanent:** a file or socket is attached to one queue for the rest of its life. Blocking and try-now calls keep working on it.
@@ -286,6 +289,7 @@ A `file_handle` is the native handle: no state outside handle tracking, free to 
 | Wake                  | a posted packet                                          | an eventfd watched by a poll in the ring                                                        |
 | Cancel                | `CancelIoEx`                                             | `IORING_OP_ASYNC_CANCEL`, sent with the next submission or wait                                 |
 | Optional features     | -                                                        | `SINGLE_ISSUER`, `DEFER_TASKRUN` (6.0, 6.1), `SUBMIT_ALL` (5.18), used when the kernel has them |
+| Buffer pools          | none                                                     | provided buffer rings in the caller's memory; `RECV` and multishot `RECVMSG` (6.0, probed through `SEND_ZC`, added in the same release) |
 
 ## Paths and directories
 

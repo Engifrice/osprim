@@ -49,6 +49,17 @@
  *   the ring watches (a poll rather than a read: eventfd reads only became
  *   non-blocking for io_uring in 5.12). The owner empties the eventfd,
  *   then clears the pending flag, then arms the poll again.
+ * - Buffer pools are provided buffer rings (REGISTER_PBUF_RING, 5.19) in
+ *   the caller's memory, one kernel group id per pool, chosen per queue
+ *   (EEXIST skips an id in use). They exist only from 6.0, the kernel of
+ *   multishot receives, which have no feature bit or opcode of their own:
+ *   the opcode probe checks SEND_ZC, added by the same 6.0 networking
+ *   work. Giving buffers back writes ring entries, then publishes the tail
+ *   (a 16-bit field inside entry 0, which the entries never overwrite).
+ *   Pooled stream receives use RECV, pooled datagram receives multishot
+ *   RECVMSG, whose msghdr (in the native area) sets the sizes of the
+ *   address and control areas the kernel writes into each buffer. A
+ *   multishot operation stays in flight until a completion without MORE.
  * - Waits pass the remaining time as a relative timeout (EXT_ARG, on
  *   CLOCK_MONOTONIC, the awake clock); a timeout is reported only once the
  *   awake clock has reached the deadline, and an early one waits again.
@@ -105,29 +116,38 @@ namespace osprim
       // Values from the kernel ABI, defined here so that older kernel
       // headers still build (the kernel decides at run time)
 
-      constexpr uint32_t SETUP_CQSIZE        = 1U << 3;  // 5.5
-      constexpr uint32_t SETUP_SUBMIT_ALL    = 1U << 7;  // 5.18
-      constexpr uint32_t SETUP_SINGLE_ISSUER = 1U << 12; // 6.0
-      constexpr uint32_t SETUP_DEFER_TASKRUN = 1U << 13; // 6.1
-      constexpr uint32_t FEAT_SINGLE_MMAP    = 1U << 0;  // 5.4
-      constexpr uint32_t FEAT_NODROP         = 1U << 1;  // 5.5
-      constexpr uint32_t FEAT_SUBMIT_STABLE  = 1U << 2;  // 5.5
-      constexpr uint32_t FEAT_EXT_ARG        = 1U << 8;  // 5.11
-      constexpr uint32_t ENTER_GETEVENTS     = 1U << 0;
-      constexpr uint32_t ENTER_EXT_ARG       = 1U << 3; // 5.11
-      constexpr unsigned REGISTER_PROBE      = 8;       // 5.6
-      constexpr uint16_t PROBE_OP_SUPPORTED  = 1U << 0;
-      constexpr uint8_t OP_NOP               = 0;
-      constexpr uint8_t OP_POLL_ADD          = 6;
-      constexpr uint8_t OP_SENDMSG           = 9;  // 5.3
-      constexpr uint8_t OP_RECVMSG           = 10; // 5.3
-      constexpr uint8_t OP_ACCEPT            = 13; // 5.5
-      constexpr uint8_t OP_ASYNC_CANCEL      = 14;
-      constexpr uint8_t OP_CONNECT           = 16; // 5.5
-      constexpr uint8_t OP_READ              = 22;
-      constexpr uint8_t OP_WRITE             = 23;
-      constexpr uint64_t OFF_SQ_RING         = 0;
-      constexpr uint64_t OFF_SQES            = 0x10000000ULL;
+      constexpr uint32_t SETUP_CQSIZE         = 1U << 3;  // 5.5
+      constexpr uint32_t SETUP_SUBMIT_ALL     = 1U << 7;  // 5.18
+      constexpr uint32_t SETUP_SINGLE_ISSUER  = 1U << 12; // 6.0
+      constexpr uint32_t SETUP_DEFER_TASKRUN  = 1U << 13; // 6.1
+      constexpr uint32_t FEAT_SINGLE_MMAP     = 1U << 0;  // 5.4
+      constexpr uint32_t FEAT_NODROP          = 1U << 1;  // 5.5
+      constexpr uint32_t FEAT_SUBMIT_STABLE   = 1U << 2;  // 5.5
+      constexpr uint32_t FEAT_EXT_ARG         = 1U << 8;  // 5.11
+      constexpr uint32_t ENTER_GETEVENTS      = 1U << 0;
+      constexpr uint32_t ENTER_EXT_ARG        = 1U << 3; // 5.11
+      constexpr unsigned REGISTER_PROBE       = 8;       // 5.6
+      constexpr uint16_t PROBE_OP_SUPPORTED   = 1U << 0;
+      constexpr uint8_t OP_NOP                = 0;
+      constexpr uint8_t OP_POLL_ADD           = 6;
+      constexpr uint8_t OP_SENDMSG            = 9;  // 5.3
+      constexpr uint8_t OP_RECVMSG            = 10; // 5.3
+      constexpr uint8_t OP_ACCEPT             = 13; // 5.5
+      constexpr uint8_t OP_ASYNC_CANCEL       = 14;
+      constexpr uint8_t OP_CONNECT            = 16; // 5.5
+      constexpr uint8_t OP_READ               = 22;
+      constexpr uint8_t OP_WRITE              = 23;
+      constexpr uint8_t OP_RECV               = 27; // 5.6
+      constexpr uint8_t OP_SEND_ZC            = 47; // 6.0: stands for 6.0
+      constexpr unsigned REGISTER_PBUF_RING   = 22; // 5.19
+      constexpr unsigned UNREGISTER_PBUF_RING = 23; // 5.19
+      constexpr uint8_t SQE_BUFFER_SELECT     = 1U << 5;
+      constexpr uint16_t RECV_MULTISHOT       = 1U << 1; // 6.0, in ioprio
+      constexpr uint32_t CQE_F_BUFFER         = 1U << 0;
+      constexpr uint32_t CQE_F_MORE           = 1U << 1;
+      constexpr uint32_t CQE_BUFFER_SHIFT     = 16;
+      constexpr uint64_t OFF_SQ_RING          = 0;
+      constexpr uint64_t OFF_SQES             = 0x10000000ULL;
 
       constexpr uint32_t REQUIRED_FEATURES =
           FEAT_SINGLE_MMAP | FEAT_NODROP | FEAT_SUBMIT_STABLE | FEAT_EXT_ARG;
@@ -211,8 +231,60 @@ namespace osprim
       static_assert(
           detail::ASYNC_IO_ACCEPT_LOC_SIZE + sizeof(accept_native)
           <= ASYNC_IO_ACCEPT_NATIVE_SIZE);
+      /// @brief A pooled datagram receive's native area: the msghdr and the
+      /// room it names. The kernel only reads the sizes (it writes the
+      /// address and control data into each buffer), but the pointers stay
+      /// valid.
+      struct pool_datagram_native
+      {
+        msghdr m;
+        /// @brief IPv6 needs 28 bytes; 32 puts the control data of each
+        /// buffer on an 8-byte boundary.
+        alignas(8) unsigned char name[32];
+        detail::socket_receive_control control;
+      };
+      /// @brief struct io_uring_recvmsg_out, at the start of each buffer.
+      struct recvmsg_out
+      {
+        uint32_t namelen;
+        uint32_t controllen;
+        uint32_t payloadlen;
+        uint32_t flags;
+      };
+
       static_assert(alignof(datagram_receive_native) <= 8);
       static_assert(alignof(datagram_send_native) <= 8);
+      static_assert(alignof(pool_datagram_native) <= 8);
+      static_assert(
+          sizeof(pool_datagram_native)
+          <= ASYNC_IO_POOL_DATAGRAM_RECEIVE_NATIVE_SIZE);
+      static_assert(
+          sizeof(recvmsg_out) + sizeof(pool_datagram_native::name)
+              + sizeof(detail::socket_receive_control::bytes)
+          == ASYNC_IO_POOL_DATAGRAM_OVERHEAD);
+      static_assert(
+          sizeof(detail::native_address) <= sizeof(pool_datagram_native::name));
+
+      /// @brief struct io_uring_buf: one ring entry. In entry 0, `resv` is
+      /// the ring's tail (struct io_uring_buf_ring).
+      struct buf_entry
+      {
+        uint64_t addr;
+        uint32_t len;
+        uint16_t bid;
+        uint16_t resv;
+      };
+      static_assert(sizeof(buf_entry) == 16);
+
+      /// @brief struct io_uring_buf_reg.
+      struct buf_reg
+      {
+        uint64_t ring_addr;
+        uint32_t ring_entries;
+        uint16_t bgid;
+        uint16_t flags;
+        uint64_t resv[3];
+      };
 
       /// @brief The native area of an operation, as `T` (created at submit).
       template<class T>
@@ -262,6 +334,10 @@ namespace osprim
         bool wake_armed;
         /// @brief The wake poll failed: wakes are no longer delivered
         bool wake_broken;
+        /// @brief Buffer pools can be created (6.0)
+        bool pools;
+        /// @brief The kernel group id the next pool tries first
+        uint16_t next_group;
         /// @brief 1 while the eventfd holds an unconsumed wake
         std::atomic<uint32_t> wake_pending;
       };
@@ -269,6 +345,24 @@ namespace osprim
       uring_queue* state(async_io_queue& q) noexcept
       {
         return detail::async_io_state<uring_queue>(q);
+      }
+
+      /// @brief The backend state in async_io_pool::native.
+      struct uring_pool
+      {
+        uring_queue* queue;
+        buf_entry* ring;
+        uint16_t group;
+        uint16_t mask;
+        /// @brief The next entry to write (published to the ring's tail)
+        uint16_t tail;
+      };
+
+      uring_pool* pool_state(async_io_pool& pool) noexcept
+      {
+        static_assert(sizeof(uring_pool) <= ASYNC_IO_POOL_NATIVE_SIZE);
+        static_assert(alignof(uring_pool) <= 8);
+        return std::launder(reinterpret_cast<uring_pool*>(pool.native));
       }
 
       uint32_t load_acquire(uint32_t* p) noexcept
@@ -350,6 +444,8 @@ namespace osprim
         using K = async_io_op_kind;
         if (e == ECANCELED || e == EINTR)
           return fail(R::ASYNC_IO_CANCELED, e);
+        if (e == ENOBUFS && detail::async_io_is_pool_kind(h.kind))
+          return fail(R::ASYNC_IO_POOL_EMPTY, e);
         switch (h.kind)
         {
         case K::ASYNC_IO_OP_READ:
@@ -368,6 +464,7 @@ namespace osprim
             return fail(R::ASYNC_IO_CONNECTION_RESET, e);
           break;
         case K::ASYNC_IO_OP_RECEIVE_STREAM:
+        case K::ASYNC_IO_OP_RECEIVE_STREAM_POOL:
           if (e == ECONNRESET || e == EPIPE || e == ECONNABORTED)
             return fail(R::ASYNC_IO_CONNECTION_RESET, e);
           if (e == ETIMEDOUT)
@@ -405,6 +502,7 @@ namespace osprim
           break;
         }
         case K::ASYNC_IO_OP_RECEIVE_DATAGRAM:
+        case K::ASYNC_IO_OP_RECEIVE_DATAGRAM_POOL:
           if (e == ECONNREFUSED) // connected socket: the peer's port is closed
             return fail(R::ASYNC_IO_REFUSED, e);
           break;
@@ -452,10 +550,16 @@ namespace osprim
         return fail(R::ASYNC_IO_SYSTEM_ERROR, e);
       }
 
-      /// @brief Fills a completion from the kernel's result `res`.
-      void finish(async_io_completion& c, async_io_op_header& h, int res) noexcept
+      /// @brief Fills a completion from the kernel's result `res` and the
+      /// completion's `flags`.
+      void finish(
+          async_io_completion& c, async_io_op_header& h, int res,
+          uint32_t flags) noexcept
       {
         using K = async_io_op_kind;
+        c.more  = (flags & CQE_F_MORE) != 0;
+        if ((flags & CQE_F_BUFFER) != 0)
+          c.buffer_id = static_cast<uint16_t>(flags >> CQE_BUFFER_SHIFT);
         if (res < 0)
         {
           if (h.kind == K::ASYNC_IO_OP_CONNECT && res == -EISCONN)
@@ -526,8 +630,9 @@ namespace osprim
             if (tag == REJECTED_TAG)
               c.result = fail(static_cast<async_io_result>(c.op->native[0]));
             else
-              finish(c, *c.op, cqe.res);
-            --s->in_flight;
+              finish(c, *c.op, cqe.res, cqe.flags);
+            if (!c.more) // a multishot receive stays in flight
+              --s->in_flight;
           }
           ++head;
         }
@@ -566,18 +671,18 @@ namespace osprim
         }
       }
 
-      /// @brief READ, WRITE and ASYNC_CANCEL are supported by the ring.
+      /// @brief READ, WRITE and ASYNC_CANCEL are supported by the ring
+      /// (`supported`), and SEND_ZC, standing for 6.0 (`pools`).
       /// @return 0, or the errno of the probe
-      int probe(int fd, bool* supported) noexcept
+      int probe(int fd, bool* supported, bool* pools) noexcept
       {
         probe_buffer p{};
         if (::syscall(__NR_io_uring_register, fd, REGISTER_PROBE, &p, PROBE_OPS) < 0)
           return errno;
-        const uint8_t needed[] = {OP_READ, OP_WRITE, OP_ASYNC_CANCEL};
-        *supported             = true;
-        for (const uint8_t op : needed)
-          if (op > p.last_op || (p.ops[op].flags & PROBE_OP_SUPPORTED) == 0)
-            *supported = false;
+        auto has = [&p](uint8_t op) noexcept
+        { return op <= p.last_op && (p.ops[op].flags & PROBE_OP_SUPPORTED) != 0; };
+        *supported = has(OP_READ) && has(OP_WRITE) && has(OP_ASYNC_CANCEL);
+        *pools     = has(OP_SEND_ZC);
         return 0;
       }
     } // namespace
@@ -633,7 +738,9 @@ namespace osprim
           return fail(R::ASYNC_IO_QUEUE_CREATE_TOO_OLD);
         }
         bool supported = false;
-        if (const int pe = probe(s->ring_fd, &supported); pe != 0 || !supported)
+        bool pools     = false;
+        if (const int pe = probe(s->ring_fd, &supported, &pools);
+            pe != 0 || !supported)
         {
           close_ring(s);
           s->~uring_queue();
@@ -642,6 +749,7 @@ namespace osprim
           return pe != 0 ? fail(R::ASYNC_IO_QUEUE_CREATE_TOO_OLD, pe)
                          : fail(R::ASYNC_IO_QUEUE_CREATE_TOO_OLD);
         }
+        s->pools = pools;
 
         // One mapping for both rings (SINGLE_MMAP), one for the entries
         const size_t sq_size = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
@@ -969,6 +1077,37 @@ namespace osprim
               sqe->rw_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
               break;
             }
+            case K::ASYNC_IO_OP_RECEIVE_STREAM_POOL:
+            {
+              auto& op = detail::async_io_op_as<async_io_pool_stream_receive_op>(h);
+              // No address and length: the kernel takes a whole buffer
+              sqe->opcode    = OP_RECV;
+              sqe->fd        = op.socket.native;
+              sqe->flags     = SQE_BUFFER_SELECT;
+              sqe->buf_group = pool_state(*op.pool)->group;
+              if (op.multishot)
+                sqe->ioprio = RECV_MULTISHOT;
+              break;
+            }
+            case K::ASYNC_IO_OP_RECEIVE_DATAGRAM_POOL:
+            {
+              auto& op =
+                  detail::async_io_op_as<async_io_pool_datagram_receive_op>(h);
+              auto* n             = new (op.native) pool_datagram_native{};
+              n->m.msg_name       = n->name;
+              n->m.msg_namelen    = static_cast<socklen_t>(sizeof(n->name));
+              n->m.msg_control    = n->control.bytes;
+              n->m.msg_controllen = static_cast<decltype(n->m.msg_controllen)>(
+                  sizeof(n->control.bytes));
+              sqe->opcode    = OP_RECVMSG;
+              sqe->fd        = op.socket.native;
+              sqe->addr      = address_of(&n->m);
+              sqe->len       = 1;
+              sqe->flags     = SQE_BUFFER_SELECT;
+              sqe->buf_group = pool_state(*op.pool)->group;
+              sqe->ioprio    = RECV_MULTISHOT;
+              break;
+            }
             }
           ++s->sq_tail;
           ++s->in_flight;
@@ -1101,6 +1240,102 @@ namespace osprim
         } while (r < 0 && errno == EINTR);
         if (r < 0)
           s->wake_pending.store(0, std::memory_order_release);
+      }
+
+      status<async_io_pool_create_result> platform_async_io_pool_create(
+          async_io_queue& q, const async_io_pool_desc& desc,
+          async_io_pool& out) noexcept
+      {
+        using R        = async_io_pool_create_result;
+        uring_queue* s = state(q);
+        if (!s->pools)
+          return fail(R::ASYNC_IO_POOL_CREATE_UNSUPPORTED);
+        auto* ring = static_cast<buf_entry*>(desc.ring_memory);
+        // The kernel starts reading at the tail found in the ring: empty
+        std::atomic_ref<uint16_t>(ring[0].resv).store(0, std::memory_order_relaxed);
+        buf_reg reg{};
+        reg.ring_addr    = address_of(ring);
+        reg.ring_entries = desc.entries;
+        int e            = EEXIST;
+        // Group ids are not reused while registered: skip those in use
+        for (uint32_t tries = 0; tries <= 0xFFFF && e == EEXIST; ++tries)
+        {
+          reg.bgid = s->next_group++;
+          e        = ::syscall(
+                         __NR_io_uring_register, s->ring_fd, REGISTER_PBUF_RING, &reg, 1)
+                             < 0
+                         ? errno
+                         : 0;
+        }
+        if (e != 0)
+          return e == ENOMEM ? fail(R::ASYNC_IO_POOL_CREATE_OUT_OF_MEMORY, e)
+                             : fail(R::ASYNC_IO_POOL_CREATE_SYSTEM_ERROR, e);
+        uring_pool* p = new (out.native) uring_pool{};
+        p->queue      = s;
+        p->ring       = ring;
+        p->group      = reg.bgid;
+        p->mask       = static_cast<uint16_t>(desc.entries - 1);
+        p->tail       = 0;
+        return {};
+      }
+
+      void platform_async_io_pool_destroy(async_io_pool& pool) noexcept
+      {
+        uring_pool* p = pool_state(pool);
+        buf_reg reg{};
+        reg.bgid = p->group;
+        (void)::syscall(
+            __NR_io_uring_register, p->queue->ring_fd, UNREGISTER_PBUF_RING, &reg,
+            1);
+        p->~uring_pool();
+      }
+
+      void platform_async_io_pool_provide(
+          async_io_pool& pool, const async_io_pool_buffer* buffers,
+          size_t count) noexcept
+      {
+        uring_pool* p = pool_state(pool);
+        uint16_t tail = p->tail;
+        for (size_t i = 0; i < count; ++i)
+        {
+          // Field by field: entry 0's `resv` is the tail
+          buf_entry& b = p->ring[tail & p->mask];
+          b.addr       = address_of(buffers[i].address);
+          b.len        = buffers[i].size;
+          b.bid        = buffers[i].id;
+          tail         = static_cast<uint16_t>(tail + 1);
+        }
+        // Release: the kernel sees the entries once it sees the new tail
+        std::atomic_ref<uint16_t>(p->ring[0].resv)
+            .store(tail, std::memory_order_release);
+        p->tail = tail;
+      }
+
+      const void* platform_async_io_pool_datagram(
+          const void* buffer, uint32_t transferred, datagram_receive& out) noexcept
+      {
+        // The header, then the address area, the control area and the
+        // payload, sized as the receive's msghdr asked
+        const auto* b = static_cast<const unsigned char*>(buffer);
+        recvmsg_out h;
+        ::memcpy(&h, b, sizeof(h));
+        native_address address{};
+        const size_t name_size =
+            h.namelen < sizeof(address) ? h.namelen : sizeof(address);
+        ::memcpy(&address, b + sizeof(h), name_size);
+        msghdr m{};
+        if (h.controllen != 0)
+        {
+          // Read in place: the buffer is 8-aligned, and so is this offset
+          m.msg_control = const_cast<unsigned char*>(
+              b + sizeof(h) + sizeof(pool_datagram_native::name));
+          m.msg_controllen = static_cast<decltype(m.msg_controllen)>(h.controllen);
+        }
+        m.msg_flags           = static_cast<int>(h.flags);
+        const uint32_t stored = transferred - ASYNC_IO_POOL_DATAGRAM_OVERHEAD;
+        detail::socket_datagram_receive_finish(
+            m, address, stored, h.payloadlen > stored, &out);
+        return b + ASYNC_IO_POOL_DATAGRAM_OVERHEAD;
       }
     } // namespace detail
   } // namespace v0_1

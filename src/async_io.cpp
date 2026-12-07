@@ -20,8 +20,16 @@
  *   operations it did not start; waits give back the ones they return.
  * - An accepted socket is tracked by the wait that returns it, under the
  *   location of the submission (kept in the accept's native area).
+ * - A multishot receive stays counted until its completion without `more`.
+ * - A pool is tracked under its address (ASYNC_IO_POOL_TRACK_TYPE), with
+ *   its queue's id and a count of its operations in flight; the queue's
+ *   metadata counts its pools. Never destroying a pool is a leak;
+ *   destroying it with operations in flight, destroying a queue before its
+ *   pools, and using a pool of another queue are caught.
  *********************************************************************/
 #include "internal.hpp"
+
+#include <osprim/region.hpp>
 
 namespace osprim
 {
@@ -157,6 +165,30 @@ namespace osprim
               "osprim::async_io_queue_submit: accept on a DATAGRAM socket");
           return;
         }
+        case K::ASYNC_IO_OP_RECEIVE_STREAM_POOL:
+        {
+          const auto& op =
+              detail::async_io_op_as<async_io_pool_stream_receive_op>(h);
+          (void)op; // only read by OSPRIM_ASSERT, which may be compiled out
+          OSPRIM_ASSERT(
+              is_stream(op.socket),
+              "osprim::async_io_queue_submit: stream receive on a DATAGRAM socket");
+          OSPRIM_ASSERT(
+              op.pool != nullptr, "osprim::async_io_queue_submit: null pool");
+          return;
+        }
+        case K::ASYNC_IO_OP_RECEIVE_DATAGRAM_POOL:
+        {
+          const auto& op =
+              detail::async_io_op_as<async_io_pool_datagram_receive_op>(h);
+          (void)op; // only read by OSPRIM_ASSERT, which may be compiled out
+          OSPRIM_ASSERT(
+              !is_stream(op.socket),
+              "osprim::async_io_queue_submit: datagram receive on a STREAM socket");
+          OSPRIM_ASSERT(
+              op.pool != nullptr, "osprim::async_io_queue_submit: null pool");
+          return;
+        }
         }
         OSPRIM_ASSERT(false, "osprim::async_io_queue_submit: invalid kind");
       }
@@ -187,8 +219,10 @@ namespace osprim
         if (!detail::track_get(
                 detail::SOCKET_TRACK_TYPE, detail::socket_key(s.native), &m))
           return;
-        const bool send    = h.kind == async_io_op_kind::ASYNC_IO_OP_SEND_STREAM;
-        const bool receive = h.kind == async_io_op_kind::ASYNC_IO_OP_RECEIVE_STREAM;
+        const bool send = h.kind == async_io_op_kind::ASYNC_IO_OP_SEND_STREAM;
+        const bool receive =
+            h.kind == async_io_op_kind::ASYNC_IO_OP_RECEIVE_STREAM
+            || h.kind == async_io_op_kind::ASYNC_IO_OP_RECEIVE_STREAM_POOL;
         if (delta > 0)
         {
           (void)id;
@@ -213,6 +247,43 @@ namespace osprim
         detail::track_set_meta(
             detail::SOCKET_TRACK_TYPE, detail::socket_key(s.native), m);
       }
+
+      /// @brief Counts a pooled receive in (`delta` 1, checking that its
+      /// pool belongs to queue `id`) or out (`delta` -1) of its pool's
+      /// tracking words.
+      void pool_count(async_io_op_header& h, int delta, uint64_t id) noexcept
+      {
+        const async_io_pool* pool = detail::async_io_pool_of(h);
+        if (pool == nullptr)
+          return;
+        detail::track_meta m{};
+        if (!detail::track_get(
+                detail::ASYNC_IO_POOL_TRACK_TYPE, detail::async_io_pool_key(*pool),
+                &m))
+          return;
+        (void)id;
+        OSPRIM_ASSERT(
+            delta < 0 || m.words[detail::POOL_META_QUEUE] == id,
+            "osprim::async_io_queue_submit: pool of another queue");
+        m.words[detail::POOL_META_IN_FLIGHT] +=
+            static_cast<uint64_t>(static_cast<int64_t>(delta));
+        detail::track_set_meta(
+            detail::ASYNC_IO_POOL_TRACK_TYPE, detail::async_io_pool_key(*pool), m);
+      }
+
+    #if OSPRIM_OS_LINUX
+      /// @brief Adds `delta` to the pool count of queue `id` (pools exist
+      /// on Linux only).
+      void queue_pools_add(uint64_t id, int delta) noexcept
+      {
+        detail::track_meta m{};
+        if (!detail::track_get(detail::ASYNC_IO_QUEUE_TRACK_TYPE, id, &m))
+          return;
+        m.words[detail::QUEUE_META_POOLS] +=
+            static_cast<uint64_t>(static_cast<int64_t>(delta));
+        detail::track_set_meta(detail::ASYNC_IO_QUEUE_TRACK_TYPE, id, m);
+      }
+    #endif
   #endif
     } // namespace
 
@@ -236,6 +307,17 @@ namespace osprim
       OSPRIM_ASSERT(
           detail::platform_async_io_in_flight(q) == 0,
           "osprim::async_io_queue_destroy: operations still in flight");
+  #if OSPRIM_TRACKING
+      {
+        detail::track_meta m{};
+        if (detail::track_get(
+                detail::ASYNC_IO_QUEUE_TRACK_TYPE, detail::platform_async_io_id(q),
+                &m))
+          OSPRIM_ASSERT(
+              m.words[detail::QUEUE_META_POOLS] == 0,
+              "osprim::async_io_queue_destroy: pools not destroyed yet");
+      }
+  #endif
       detail::track_close(
           detail::ASYNC_IO_QUEUE_TRACK_TYPE, detail::platform_async_io_id(q), loc);
       detail::platform_async_io_destroy(q);
@@ -310,6 +392,8 @@ namespace osprim
           new (detail::async_io_op_as<async_io_accept_op>(h).native)
               std::source_location(loc);
   #if OSPRIM_TRACKING
+        if (detail::async_io_is_pool_kind(h.kind))
+          pool_count(h, 1, id);
         if (detail::async_io_is_socket_kind(h.kind))
           socket_count(h, 1, id);
         else
@@ -328,8 +412,12 @@ namespace osprim
   #if OSPRIM_TRACKING
       // The operations not started are no longer counted
       for (size_t i = submitted; i < count; ++i)
+      {
+        if (detail::async_io_is_pool_kind(ops[i]->kind))
+          pool_count(*ops[i], -1, id);
         if (detail::async_io_is_socket_kind(ops[i]->kind))
           socket_count(*ops[i], -1, id);
+      }
   #endif
       return s;
     }
@@ -349,9 +437,11 @@ namespace osprim
       for (size_t i = 0; i < count; ++i)
       {
         async_io_op_header& h = *out[i].op;
-        if (!detail::async_io_is_socket_kind(h.kind))
-          continue;
+        if (!detail::async_io_is_socket_kind(h.kind) || out[i].more)
+          continue; // a multishot receive goes on: still counted
   #if OSPRIM_TRACKING
+        if (detail::async_io_is_pool_kind(h.kind))
+          pool_count(h, -1, 0);
         socket_count(h, -1, 0);
   #endif
         if (h.kind == async_io_op_kind::ASYNC_IO_OP_ACCEPT && out[i].result.ok())
@@ -464,5 +554,110 @@ namespace osprim
     }
 
 #endif
+
+    /*****************************/
+    /* BUFFER POOLS              */
+    /*****************************/
+
+    status<async_io_pool_create_result> async_io_pool_create(
+        async_io_queue& q, const async_io_pool_desc& desc, async_io_pool& out,
+        std::source_location loc) noexcept
+    {
+#if OSPRIM_OS_LINUX
+      OSPRIM_ASSERT(
+          desc.entries >= 1 && desc.entries <= ASYNC_IO_POOL_ENTRIES_MAX
+              && (desc.entries & (desc.entries - 1)) == 0,
+          "osprim::async_io_pool_create: entries not a power of two from 1 to "
+          "ASYNC_IO_POOL_ENTRIES_MAX");
+      OSPRIM_ASSERT(
+          desc.ring_memory != nullptr
+              && reinterpret_cast<uintptr_t>(desc.ring_memory) % region_granularity()
+                     == 0,
+          "osprim::async_io_pool_create: ring memory null or not aligned to "
+          "region_granularity()");
+      const status<async_io_pool_create_result> s =
+          detail::platform_async_io_pool_create(q, desc, out);
+      if (s.ok())
+      {
+        detail::track_meta m{};
+        m.words[detail::POOL_META_QUEUE] = detail::platform_async_io_id(q);
+        detail::track_open(
+            detail::ASYNC_IO_POOL_TRACK_TYPE, detail::async_io_pool_key(out), loc,
+            &m);
+  #if OSPRIM_TRACKING
+        queue_pools_add(detail::platform_async_io_id(q), 1);
+  #endif
+      }
+      return s;
+#else
+      (void)q;
+      (void)desc;
+      (void)out;
+      (void)loc;
+      return {
+          async_io_pool_create_result::ASYNC_IO_POOL_CREATE_UNSUPPORTED,
+          native_error_kind::NATIVE_ERROR_NONE, 0};
+#endif
+    }
+
+    void async_io_pool_destroy(
+        async_io_pool& pool, std::source_location loc) noexcept
+    {
+#if OSPRIM_OS_LINUX
+  #if OSPRIM_TRACKING
+      detail::track_meta m{};
+      if (detail::track_get(
+              detail::ASYNC_IO_POOL_TRACK_TYPE, detail::async_io_pool_key(pool), &m))
+      {
+        OSPRIM_ASSERT(
+            m.words[detail::POOL_META_IN_FLIGHT] == 0,
+            "osprim::async_io_pool_destroy: operations using the pool still in "
+            "flight");
+        queue_pools_add(m.words[detail::POOL_META_QUEUE], -1);
+      }
+  #endif
+      detail::track_close(
+          detail::ASYNC_IO_POOL_TRACK_TYPE, detail::async_io_pool_key(pool), loc);
+      detail::platform_async_io_pool_destroy(pool);
+#else
+      (void)pool;
+      (void)loc;
+      OSPRIM_ASSERT(false, "osprim::async_io_pool_destroy: no pool can exist");
+#endif
+    }
+
+    void async_io_pool_provide(
+        async_io_pool& pool, const async_io_pool_buffer* buffers,
+        size_t count) noexcept
+    {
+#if OSPRIM_OS_LINUX
+      OSPRIM_ASSERT(
+          buffers != nullptr || count == 0,
+          "osprim::async_io_pool_provide: null buffers");
+      detail::platform_async_io_pool_provide(pool, buffers, count);
+#else
+      (void)pool;
+      (void)buffers;
+      (void)count;
+      OSPRIM_ASSERT(false, "osprim::async_io_pool_provide: no pool can exist");
+#endif
+    }
+
+    const void* async_io_pool_datagram(
+        const void* buffer, uint32_t transferred, datagram_receive& out) noexcept
+    {
+#if OSPRIM_OS_LINUX
+      OSPRIM_ASSERT(
+          buffer != nullptr && transferred >= ASYNC_IO_POOL_DATAGRAM_OVERHEAD,
+          "osprim::async_io_pool_datagram: not a pooled datagram");
+      return detail::platform_async_io_pool_datagram(buffer, transferred, out);
+#else
+      (void)buffer;
+      (void)transferred;
+      (void)out;
+      OSPRIM_ASSERT(false, "osprim::async_io_pool_datagram: no pool can exist");
+      return nullptr;
+#endif
+    }
   } // namespace v0_1
 } // namespace osprim
