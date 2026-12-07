@@ -223,7 +223,7 @@ namespace osprim
         {
           in6_pktinfo p{};
           ::memcpy(&p.ipi6_addr, r.local.address, 16);
-          p.ipi6_ifindex = r.local.scope_id;
+          p.ipi6_ifindex = static_cast<decltype(p.ipi6_ifindex)>(r.local.scope_id);
           push_control(room, &used, IPPROTO_IPV6, IPV6_PKTINFO, &p, sizeof(p));
         }
         if (r.ecn != 0)
@@ -692,8 +692,9 @@ namespace osprim
             {datagram_extra::DATAGRAM_EXTRA_TIMESTAMP, timestamp, {0, 0}},
         };
         // A dual-stack socket bound to an IPv4 address only carries IPv4
-        // traffic: IPv4-level options only (Windows refuses the others)
-        const bool v4_bound = dual_bound_to_ipv4(s);
+        // traffic: IPv4-level options only. Not on Apple, which refuses
+        // IPv4-level options on every IPv6 socket (EINVAL)
+        const bool v4_bound = !OSPRIM_OS_APPLE && dual_bound_to_ipv4(s);
         const bool v4       = ipv4_level(s.family) || v4_bound;
         const bool v6 =
             s.family != socket_family::SOCKET_FAMILY_IPV4_ONLY && !v4_bound;

@@ -428,7 +428,8 @@ namespace osprim
     /// them on for IPv4 and IPv6 traffic; once bound to an IPv4 address it
     /// only carries IPv4 traffic, and only gets the IPv4 options (Windows
     /// refuses the IPv6 ones then): set the extras after socket_bind() or
-    /// before, either works.
+    /// before, either works. Apple refuses IPv4-level options on IPv6
+    /// sockets: a dual-stack socket only gets the IPv6 ones there.
     ///
     /// Timestamps are taken by the OS when the datagram arrives, and
     /// reported as the awake instant that was that long before the receive
