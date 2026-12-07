@@ -17,6 +17,7 @@ osprim provides **mechanism, not policy**: the lowest-level building blocks, wit
 | File              | `osprim/file.hpp`      | Open, positioned read and write, flush, size and identity, adoption of native handles, unbuffered I/O                                                                            |
 | Region            | `osprim/region.hpp`    | Mapped regions of files                                                                                                                                                          |
 | Async I/O         | `osprim/async_io.hpp`  | Asynchronous file reads and writes and socket operations where the kernel performs them (I/O completion ports, io_uring): queues, batched submission, deadlines, wakes          |
+| Registered I/O    | `osprim/rio.hpp`       | Windows RIO for UDP: registered memory, request queues posting batches in one system call, completion queues read without one, wakes through an async I/O queue           |
 | Path              | `osprim/path.hpp`      | Directory handles and operations relative to them: entry information, create, remove, rename, symlink targets, listing, canonical paths, the current directory, backup exclusion |
 | Known directories | `osprim/known_dir.hpp` | Where the platform wants data, state, caches and temporary files; the executable's and resources' directories; overrides                                                         |
 | Dynamic libraries | `osprim/dynlib.hpp`    | Load by path or from the system, symbols, release, the path of the module containing an address                                                                                  |
@@ -290,6 +291,27 @@ A `file_handle` is the native handle: no state outside handle tracking, free to 
 | Cancel                | `CancelIoEx`                                             | `IORING_OP_ASYNC_CANCEL`, sent with the next submission or wait                                 |
 | Optional features     | -                                                        | `SINGLE_ISSUER`, `DEFER_TASKRUN` (6.0, 6.1), `SUBMIT_ALL` (5.18), used when the kernel has them |
 | Buffer pools          | none                                                     | provided buffer rings in the caller's memory; `RECV` and multishot `RECVMSG` (6.0, probed through `SEND_ZC`, added in the same release) |
+
+## Registered I/O (Windows)
+
+`osprim/rio.hpp` gives UDP sockets opened with `socket_desc::registered_io` the Windows Registered I/O path: requests and completions live in queues shared with the kernel, a batch of requests costs one system call, and collecting completions costs none.
+
+| Goal                                        | Use |
+| ------------------------------------------- | --- |
+| Lock memory for requests                    | `rio_region_register()` |
+| Create a queue of completions               | `rio_completion_queue_create()` |
+| Give a socket its requests                  | `rio_request_queue_create()` |
+| Send or receive datagrams, one call a batch | `rio_request_queue_send()`, `rio_request_queue_receive()` |
+| Collect finished requests, no system call   | `rio_completion_queue_dequeue()` |
+| Sleep until requests finish                 | `rio_completion_queue_arm()`, then `async_io_queue_wait()` |
+| Read a received datagram's sender and extras | `rio_datagram()` |
+
+- **Buffers** are named by region and offset. Each starts with `RIO_DATAGRAM_OVERHEAD` bytes for the addresses and control data (the same for sends and receives, so a received buffer is sent back with its payload in place); the payload follows. Records keep the meanings of `datagram_send` (destination, source address, ECN, segment size) and the try-now extras.
+- **Completions** carry the request's `user` value, an `async_io_result` and the payload bytes. Truncation is `OK`; `rio_datagram()` reports it.
+- **Posting** stops at a full request queue (`OK`, fewer posted) and refuses a destination of the wrong family before any system call (`WRONG_FAMILY`).
+- **Waking:** a completion queue created with `wake` makes that async I/O queue's wait return early once per `rio_completion_queue_arm()`. Loop: dequeue until empty, arm, wait.
+- **Lifetimes:** a request queue lives as long as its socket; closing the socket aborts its requests (`CANCELED`). Destroy completion queues after dequeuing those, and deregister regions last.
+- Elsewhere `RIO_AVAILABLE` is false and creating anything returns `UNSUPPORTED`.
 
 ## Paths and directories
 

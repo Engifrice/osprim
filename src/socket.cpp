@@ -38,6 +38,9 @@ namespace osprim
         const socket_desc& desc, socket_handle& out,
         std::source_location loc) noexcept
     {
+      OSPRIM_ASSERT(
+          !desc.registered_io || desc.kind == socket_kind::SOCKET_KIND_DATAGRAM,
+          "osprim::socket_open: registered_io is for DATAGRAM sockets only");
       native_socket_t native{};
       const status<socket_open_result> s =
           detail::platform_socket_open(desc, &native);
@@ -58,6 +61,7 @@ namespace osprim
             m.words[detail::SOCKET_META_IN_FLIGHT] == 0,
             "osprim::socket_close: queued operations still in flight (cancel "
             "them and collect their completions first)");
+      detail::rio_socket_closing(s.native);
 #endif
       detail::track_close(
           detail::SOCKET_TRACK_TYPE, detail::socket_key(s.native), loc);

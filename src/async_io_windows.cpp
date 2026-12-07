@@ -38,6 +38,9 @@
  * - Wakes are packets with KEY_WAKE, coalesced by a pending flag cleared
  *   by the owner after it takes the packet: a wake sent in between finds
  *   the flag still set and is covered by the wait that is returning.
+ * - An armed RIO completion queue posts one packet with ASYNC_IO_KEY_RIO
+ *   (rio_windows.cpp): an early return like a wake, with no flag (RIO
+ *   posts once per arming) and no operation behind it.
  * - GetQueuedCompletionStatusEx takes milliseconds: the remaining time is
  *   rounded up, and a timeout is reported only once the awake clock has
  *   reached the deadline, after one last poll without waiting (packets
@@ -86,6 +89,9 @@ namespace osprim
       /// @brief Posted by submission: osprim refused the operation, the
       /// async_io_result in OVERLAPPED::Internal.
       constexpr ULONG_PTR KEY_REJECTED = 3;
+      static_assert(
+          detail::ASYNC_IO_KEY_RIO > KEY_REJECTED,
+          "the RIO notification key (rio_windows.cpp) must differ from these");
 
 #ifndef WSA_FLAG_NO_HANDLE_INHERIT
   #define WSA_FLAG_NO_HANDLE_INHERIT 0x80
@@ -646,6 +652,11 @@ namespace osprim
         return state(q)->id;
       }
 
+      void* platform_async_io_port(async_io_queue& q) noexcept
+      {
+        return state(q)->port;
+      }
+
       uint32_t platform_async_io_in_flight(async_io_queue& q) noexcept
       {
         return state(q)->in_flight;
@@ -774,6 +785,13 @@ namespace osprim
               // Acquire: a wake merged into this one (it found the flag
               // set) happened before, and its caller's stores are visible
               s->wake_pending.exchange(0, std::memory_order_acq_rel);
+              woken = true;
+              continue;
+            }
+            if (entry.lpCompletionKey == detail::ASYNC_IO_KEY_RIO)
+            {
+              // An armed RIO completion queue has completions: the caller
+              // dequeues it (one packet per arming, nothing to clear)
               woken = true;
               continue;
             }

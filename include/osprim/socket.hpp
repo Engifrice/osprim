@@ -170,7 +170,8 @@ namespace osprim
       /// @brief Windows Registered I/O (WSA_FLAG_REGISTERED_IO). Refused
       /// elsewhere (UNSUPPORTED). Windows refuses non-blocking mode and
       /// SIO_UDP_NETRESET on these sockets, so they get neither: use them
-      /// through Registered I/O requests only, which never block.
+      /// through Registered I/O requests only (osprim/rio.hpp), which never
+      /// block. DATAGRAM sockets only (checked).
       bool registered_io = false;
     };
 

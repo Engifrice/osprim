@@ -3,7 +3,8 @@
  * @brief  Internal: the native datagram bookkeeping the try-now calls
  * (socket_posix.cpp, socket_windows.cpp) and the completion queue
  * (async_io_linux.cpp, async_io_windows.cpp) share, so a queued datagram
- * is built and decoded exactly as a try-now one.
+ * is built and decoded exactly as a try-now one. Registered I/O
+ * (rio_windows.cpp) uses them too.
  *********************************************************************/
 #ifndef OSPRIM_SRC_SOCKET_NATIVE_HPP
 #define OSPRIM_SRC_SOCKET_NATIVE_HPP
@@ -81,6 +82,9 @@ namespace osprim
         LPFN_CONNECTEX connect_ex;
         LPFN_GETACCEPTEXSOCKADDRS get_accept_ex_sockaddrs;
         int tcp_error;
+        /// @brief Registered I/O; valid if `rio_error` is 0.
+        RIO_EXTENSION_FUNCTION_TABLE rio;
+        int rio_error;
       };
 
       /// @brief The functions looked up by initialize().

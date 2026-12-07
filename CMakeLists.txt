@@ -42,7 +42,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(_osprim_platform_sources src/clock_linux.cpp src/wait_linux.cpp src/thread_posix.cpp src/power_linux.cpp src/topology_linux.cpp src/file_posix.cpp src/path_posix.cpp src/known_dir_posix.cpp src/dynlib_posix.cpp src/socket_posix.cpp src/socket_ready_linux.cpp src/async_io_linux.cpp)
 elseif(WIN32)
   set(_osprim_platform 3)
-  set(_osprim_platform_sources src/clock_windows.cpp src/wait_windows.cpp src/thread_windows.cpp src/power_windows.cpp src/topology_windows.cpp src/file_windows.cpp src/path_windows.cpp src/known_dir_windows.cpp src/dynlib_windows.cpp src/socket_windows.cpp src/async_io_windows.cpp)
+  set(_osprim_platform_sources src/clock_windows.cpp src/wait_windows.cpp src/thread_windows.cpp src/power_windows.cpp src/topology_windows.cpp src/file_windows.cpp src/path_windows.cpp src/known_dir_windows.cpp src/dynlib_windows.cpp src/socket_windows.cpp src/async_io_windows.cpp src/rio_windows.cpp)
 elseif(APPLE)
   set(_osprim_platform 4)
   set(_osprim_platform_sources src/clock_apple.cpp src/wait_apple.cpp src/thread_posix.cpp src/power_apple.cpp src/topology_apple.cpp src/file_posix.cpp src/path_posix.cpp src/known_dir_posix.cpp src/dynlib_posix.cpp src/socket_posix.cpp src/socket_ready_apple.cpp)
@@ -72,6 +72,7 @@ add_library(osprim ${_osprim_library_type}
   include/osprim/known_dir.hpp
   include/osprim/path.hpp
   include/osprim/region.hpp
+  include/osprim/rio.hpp
   include/osprim/socket.hpp
   include/osprim/socket_ready.hpp
   include/osprim/wait.hpp
@@ -93,6 +94,7 @@ add_library(osprim ${_osprim_library_type}
   src/path.cpp
   src/thread.cpp
   src/power.cpp
+  src/rio.cpp
   src/socket.cpp
   src/socket_ready.cpp
   src/topology.cpp

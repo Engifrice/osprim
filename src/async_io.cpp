@@ -26,6 +26,8 @@
  *   metadata counts its pools. Never destroying a pool is a leak;
  *   destroying it with operations in flight, destroying a queue before its
  *   pools, and using a pool of another queue are caught.
+ * - The queue's metadata also counts the RIO completion queues that wake
+ *   it (rio.cpp): destroying the queue before them is caught.
  *********************************************************************/
 #include "internal.hpp"
 
@@ -313,9 +315,15 @@ namespace osprim
         if (detail::track_get(
                 detail::ASYNC_IO_QUEUE_TRACK_TYPE, detail::platform_async_io_id(q),
                 &m))
+        {
           OSPRIM_ASSERT(
               m.words[detail::QUEUE_META_POOLS] == 0,
               "osprim::async_io_queue_destroy: pools not destroyed yet");
+          OSPRIM_ASSERT(
+              m.words[detail::QUEUE_META_RIO] == 0,
+              "osprim::async_io_queue_destroy: RIO completion queues waking it "
+              "not destroyed yet");
+        }
       }
   #endif
       detail::track_close(

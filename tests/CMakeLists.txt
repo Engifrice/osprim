@@ -89,6 +89,7 @@ add_executable(osprim_tests
   test_topology.cpp
   test_file.cpp
   test_region.cpp
+  test_rio.cpp
   test_socket.cpp
   test_socket_ready.cpp
   test_path.cpp

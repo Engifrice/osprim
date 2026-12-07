@@ -14,6 +14,7 @@
 #include <osprim/platform.hpp>
 #include <osprim/power.hpp>
 #include <osprim/region.hpp>
+#include <osprim/rio.hpp>
 #include <osprim/socket.hpp>
 #include <osprim/socket_ready.hpp>
 #include <osprim/thread.hpp>

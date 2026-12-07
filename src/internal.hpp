@@ -19,6 +19,7 @@
 #include <osprim/path.hpp>
 #include <osprim/power.hpp>
 #include <osprim/region.hpp>
+#include <osprim/rio.hpp>
 #include <osprim/socket.hpp>
 #include <osprim/socket_ready.hpp>
 #include <osprim/thread.hpp>
@@ -1115,6 +1116,121 @@ namespace osprim
       /// @brief Records converted per batch of native calls: the native
       /// bookkeeping lives on the stack, in chunks of this many records.
       inline constexpr size_t SOCKET_BATCH_CHUNK = 64;
+
+      /*****************************/
+      /* REGISTERED I/O            */
+      /*****************************/
+
+      // The states below live in the handles' native bytes. RIO handles
+      // are pointers on Windows (RIO_BUFFERID, RIO_CQ, RIO_RQ): kept as
+      // void* so that rio.cpp reads the fields it checks without the
+      // Windows headers.
+
+      /// @brief A region's state.
+      struct rio_region_state
+      {
+        unsigned char* start;
+        void* id;
+        uint32_t size;
+      };
+
+      /// @brief A completion queue's state. `notify` is the OVERLAPPED of
+      /// the wake notification (its address is given to the OS).
+      struct rio_completion_queue_state
+      {
+        void* cq;
+        bool wake;
+        alignas(8) unsigned char notify[32];
+      };
+
+      /// @brief A request queue's state.
+      struct rio_request_queue_state
+      {
+        void* rq;
+        rio_completion_queue* receive_queue;
+        rio_completion_queue* send_queue;
+        native_socket_t socket;
+        socket_family family;
+      };
+
+      template<class T, class H>
+      T* rio_state(H& h) noexcept
+      {
+        static_assert(sizeof(T) <= sizeof(h.native));
+        static_assert(alignof(T) <= 8);
+        return std::launder(reinterpret_cast<T*>(h.native));
+      }
+
+      template<class T, class H>
+      const T* rio_state(const H& h) noexcept
+      {
+        static_assert(sizeof(T) <= sizeof(h.native));
+        static_assert(alignof(T) <= 8);
+        return std::launder(reinterpret_cast<const T*>(h.native));
+      }
+
+      /// @brief Regions and completion queues are tracked under their
+      /// address (they must not move); request queues under their socket
+      /// (one per socket), so that socket_close() ends their record.
+      inline constexpr const char* RIO_REGION_TRACK_TYPE = "rio_region";
+      inline constexpr const char* RIO_COMPLETION_QUEUE_TRACK_TYPE =
+          "rio_completion_queue";
+      inline constexpr const char* RIO_REQUEST_QUEUE_TRACK_TYPE =
+          "rio_request_queue";
+      template<class H>
+      uint64_t rio_key(const H& h) noexcept
+      {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&h));
+      }
+      /// @brief Index of the tracking words of a completion queue: its
+      /// requests in flight, the request queues using it (once per
+      /// direction), and the id of its wake queue (0: none).
+      inline constexpr size_t RIO_CQ_META_IN_FLIGHT = 0;
+      inline constexpr size_t RIO_CQ_META_USERS     = 1;
+      inline constexpr size_t RIO_CQ_META_WAKE      = 2;
+      /// @brief Index of the tracking words of a request queue: the keys of
+      /// its receive and send completion queues.
+      inline constexpr size_t RIO_RQ_META_RECEIVE_QUEUE = 0;
+      inline constexpr size_t RIO_RQ_META_SEND_QUEUE    = 1;
+      /// @brief Index of the tracking word of an async I/O queue counting
+      /// the RIO completion queues that wake it.
+      inline constexpr size_t QUEUE_META_RIO = 1;
+
+      /// @brief Forgets the request queue of a closing socket (tracked
+      /// builds; rio.cpp).
+      void rio_socket_closing(native_socket_t socket) noexcept;
+
+#if OSPRIM_OS_WINDOWS
+      /// @brief Completion key of the RIO wake notifications: makes the
+      /// wait return early, like a wake.
+      inline constexpr uintptr_t ASYNC_IO_KEY_RIO = 4;
+      /// @brief The I/O completion port of a queue (async_io_windows.cpp).
+      void* platform_async_io_port(async_io_queue& q) noexcept;
+
+      // Implemented by rio_windows.cpp. Arguments are validated by rio.cpp.
+
+      status<rio_region_register_result> platform_rio_region_register(
+          void* memory, uint32_t size, rio_region& out) noexcept;
+      void platform_rio_region_deregister(rio_region& region) noexcept;
+      status<rio_completion_queue_create_result> platform_rio_completion_queue_create(
+          const rio_completion_queue_desc& desc, rio_completion_queue& out) noexcept;
+      void platform_rio_completion_queue_destroy(rio_completion_queue& cq) noexcept;
+      status<rio_arm_result> platform_rio_completion_queue_arm(
+          rio_completion_queue& cq) noexcept;
+      size_t platform_rio_completion_queue_dequeue(
+          rio_completion_queue& cq, rio_completion* out, size_t capacity) noexcept;
+      status<rio_request_queue_create_result> platform_rio_request_queue_create(
+          const rio_request_queue_desc& desc, rio_request_queue& out) noexcept;
+      status<rio_post_result> platform_rio_request_queue_send(
+          rio_request_queue& rq, const rio_datagram_send* records, size_t count,
+          size_t* posted) noexcept;
+      status<rio_post_result> platform_rio_request_queue_receive(
+          rio_request_queue& rq, const rio_datagram_receive* records, size_t count,
+          size_t* posted) noexcept;
+      const void* platform_rio_datagram(
+          const rio_region& region, uint32_t offset, const rio_completion& c,
+          datagram_receive& out) noexcept;
+#endif
 
       /*****************************/
       /* READINESS QUEUES          */

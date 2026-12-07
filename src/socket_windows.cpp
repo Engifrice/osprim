@@ -152,12 +152,38 @@ namespace osprim
         return ::WSAGetLastError();
       }
 
-      /// @brief Looks up WSARecvMsg through a temporary UDP socket, and the
-      /// TCP functions of the completion queue through a TCP one.
+      /// @brief Looks up the Registered I/O functions through a temporary
+      /// registered UDP socket. @return 0, or the error
+      int load_rio(RIO_EXTENSION_FUNCTION_TABLE* out) noexcept
+      {
+        constexpr DWORD flags = WSA_FLAG_REGISTERED_IO;
+        SOCKET s = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, flags);
+        if (s == INVALID_SOCKET) // IPv4 disabled
+          s = ::WSASocketW(AF_INET6, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, flags);
+        if (s == INVALID_SOCKET)
+          return ::WSAGetLastError();
+        GUID id     = WSAID_MULTIPLE_RIO;
+        DWORD bytes = 0;
+        *out        = RIO_EXTENSION_FUNCTION_TABLE{};
+        out->cbSize = sizeof(*out);
+        int e       = 0;
+        if (::WSAIoctl(
+                s, SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER, &id, sizeof(id), out,
+                sizeof(*out), &bytes, nullptr, nullptr)
+            != 0)
+          e = ::WSAGetLastError();
+        ::closesocket(s);
+        return e;
+      }
+
+      /// @brief Looks up WSARecvMsg through a temporary UDP socket, the
+      /// TCP functions of the completion queue through a TCP one, and the
+      /// Registered I/O functions.
       void load_extensions() noexcept
       {
-        g_ext    = detail::socket_extensions{};
-        SOCKET s = lookup_socket(SOCK_DGRAM, IPPROTO_UDP);
+        g_ext           = detail::socket_extensions{};
+        g_ext.rio_error = load_rio(&g_ext.rio);
+        SOCKET s        = lookup_socket(SOCK_DGRAM, IPPROTO_UDP);
         if (s == INVALID_SOCKET)
           g_ext.recv_msg_error = ::WSAGetLastError();
         else
