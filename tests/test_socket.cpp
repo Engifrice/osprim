@@ -1556,22 +1556,27 @@ TEST_CASE("streams: nothing to accept, refused connect, not connected")
       == socket_accept_result::SOCKET_ACCEPT_WOULD_BLOCK);
   socket_close(l.h, false);
 
-  // A bound port nobody listens on refuses connections
+  // A port nobody holds refuses connections (a port bound without
+  // listening does not do: macOS drops the connection request silently)
   socket_handle holder{};
   REQUIRE(open_socket(STREAM, V4, holder).ok());
   REQUIRE(socket_bind(holder, ipv4(127, 0, 0, 1)).ok());
   ip_endpoint closed{};
   REQUIRE(socket_local_endpoint(holder, closed).ok());
-  socket_handle c{};
-  REQUIRE(open_socket(STREAM, V4, c).ok());
-  const auto r = connect_until(c, closed);
-  CHECK(r.result == socket_connect_result::SOCKET_CONNECT_REFUSED);
-  socket_close(c, false);
-
   CHECK(
       socket_shutdown(holder, socket_direction::SOCKET_DIRECTION_BOTH).result
       == socket_shutdown_result::SOCKET_SHUTDOWN_NOT_CONNECTED);
   socket_close(holder, false);
+
+  socket_handle c{};
+  REQUIRE(open_socket(STREAM, V4, c).ok());
+  const auto r = connect_until(c, closed);
+  if (r.result != socket_connect_result::SOCKET_CONNECT_REFUSED)
+    note(
+        "connect to a closed port: result %d, native code %d",
+        static_cast<int>(r.result), r.native_code);
+  CHECK(r.result == socket_connect_result::SOCKET_CONNECT_REFUSED);
+  socket_close(c, false);
 
   // An address of the other family
   REQUIRE(open_socket(STREAM, V4, c).ok());
