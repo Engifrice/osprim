@@ -105,20 +105,27 @@ namespace
   }
 
   /// @brief Reads an int socket option directly from the OS.
+  /// Windows writes some options as a single byte (TCP_NODELAY, IPV6_V6ONLY
+  /// on some sockets) and reports that size: only those bytes are read.
   int raw_option(socket_handle s, int level, int name)
   {
-    int value = -1;
+    unsigned char bytes[sizeof(int)] = {};
 #if OSPRIM_OS_WINDOWS
-    int size = sizeof(value);
+    int size = sizeof(bytes);
     REQUIRE(
         ::getsockopt(
             static_cast<SOCKET>(s.native), level, name,
-            reinterpret_cast<char*>(&value), &size)
+            reinterpret_cast<char*>(bytes), &size)
         == 0);
 #else
-    socklen_t size = sizeof(value);
-    REQUIRE(::getsockopt(s.native, level, name, &value, &size) == 0);
+    socklen_t size = sizeof(bytes);
+    REQUIRE(::getsockopt(s.native, level, name, bytes, &size) == 0);
 #endif
+    if (size == 1)
+      return bytes[0];
+    REQUIRE(size == static_cast<decltype(size)>(sizeof(int)));
+    int value = 0;
+    ::memcpy(&value, bytes, sizeof(value));
     return value;
   }
 
@@ -200,6 +207,10 @@ TEST_CASE("socket: registered I/O")
   socket_handle h{};
   const auto o = socket_open(desc, h);
 #if OSPRIM_OS_WINDOWS
+  if (!o.ok())
+    note(
+        "registered I/O socket refused: result %d, native code %d",
+        static_cast<int>(o.result), o.native_code);
   REQUIRE(o.ok());
   socket_close(h, false);
 #else
