@@ -37,12 +37,17 @@
  *   adopted (Windows: adopted handles must be overlapped). Reads and
  *   writes only: flush, size changes and opening stay synchronous file_
  *   calls, because no Windows backend performs them asynchronously.
- * - Operations (async_io_op) are owned by the caller: the library never
- *   allocates. An operation must stay valid and must not move from
- *   async_io_queue_submit() until async_io_queue_wait() returns it. So
- *   must its buffer, which belongs to the kernel in between.
+ * - Operations are owned by the caller: the library never allocates. Each
+ *   kind has its own struct (async_io_file_op), whose first member is an
+ *   async_io_op_header: submission takes headers, so files (and later
+ *   sockets) go in one batch. An operation must stay valid and must not
+ *   move from async_io_queue_submit() until async_io_queue_wait() returns
+ *   its completion. So must its buffer, which belongs to the kernel in
+ *   between.
  * - Every submitted operation completes exactly once, through
- *   async_io_queue_wait(): success, failure and cancellation alike. Even an
+ *   async_io_queue_wait(), which returns one async_io_completion per
+ *   finished operation (its result and byte count: the operation struct is
+ *   not written): success, failure and cancellation alike. Even an
  *   operation that fails or finishes during submission arrives this way.
  * - A queue has one owner thread, the only one that submits, waits,
  *   cancels and attaches. async_io_queue_wake() is the one function any
@@ -78,6 +83,7 @@
 #include <osprim/clock.hpp>
 #include <osprim/file.hpp>
 #include <osprim/platform.hpp>
+#include <osprim/socket.hpp>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -103,13 +109,13 @@ namespace osprim
     /*****************************/
 
 #if OSPRIM_OS_WINDOWS
-    /// @brief Bytes of backend storage in an async_io_op: an OVERLAPPED.
+    /// @brief Bytes of backend storage in an operation header: an OVERLAPPED.
     inline constexpr size_t ASYNC_IO_OP_NATIVE_SIZE = 32;
     /// @brief Bytes of backend storage in an async_io_queue: the port,
     /// counters and the wake flag.
     inline constexpr size_t ASYNC_IO_QUEUE_NATIVE_SIZE = 64;
 #elif OSPRIM_OS_LINUX
-    /// @brief Bytes of backend storage in an async_io_op: unused (io_uring
+    /// @brief Bytes of backend storage in an operation header: unused (io_uring
     /// keeps everything in the rings), kept so the layout has the member.
     inline constexpr size_t ASYNC_IO_OP_NATIVE_SIZE = 8;
     /// @brief Bytes of backend storage in an async_io_queue: the ring
@@ -200,38 +206,33 @@ namespace osprim
     /* OPERATIONS                */
     /*****************************/
 
-    /// @brief What an operation does.
+    /// @brief What an operation does, and so which struct holds it.
     enum class async_io_op_kind : uint8_t
     {
-      ASYNC_IO_OP_READ,
-      ASYNC_IO_OP_WRITE,
+      ASYNC_IO_OP_READ,  ///< async_io_file_op
+      ASYNC_IO_OP_WRITE, ///< async_io_file_op
     };
 
-    /// @brief Result of one operation, written at completion.
-    enum class async_io_op_result : uint8_t
+    /// @brief The first member of every operation struct. The caller sets
+    /// `kind` (and `user` if it wants) before submitting; the library owns
+    /// `native` while the operation is in flight.
+    struct async_io_op_header
     {
-      ASYNC_IO_OP_OK, ///< `transferred` < `size`: READ at the end of the file, WRITE when space ran out
-      ASYNC_IO_OP_CANCELED, ///< async_io_queue_cancel() stopped it (`transferred` may be > 0)
-      ASYNC_IO_OP_NO_SPACE,       ///< WRITE: disk full or quota reached
-      ASYNC_IO_OP_FILE_TOO_LARGE, ///< WRITE: above the filesystem's file size limit
-      ASYNC_IO_OP_IO_ERROR,       ///< The device failed
-      ASYNC_IO_OP_MISALIGNED, ///< Unbuffered file and unaligned offset, size or buffer
-      ASYNC_IO_OP_SYSTEM_ERROR, ///< Any other refusal (see native_code)
-    };
-
-    /// @brief One read or write, owned by the caller. The caller fills the
-    /// request fields before submitting; the library writes `result` and
-    /// `transferred` at completion, and owns `native` while in flight.
-    /// The same record may be submitted again once returned by a wait.
-    struct async_io_op
-    {
-      // Backend (first: its alignment then needs no padding)
-
-      /// @brief Backend storage (Windows: the OVERLAPPED).
+      /// @brief Backend storage (Windows: the OVERLAPPED). First: its
+      /// alignment then needs no padding.
       alignas(8) unsigned char native[ASYNC_IO_OP_NATIVE_SIZE];
+      /// @brief Which operation, and so which struct starts with this header.
+      async_io_op_kind kind;
+      /// @brief Free for the caller: not read or written by the library.
+      void* user;
+    };
 
-      // Request
-
+    /// @brief One read or write of a file, owned by the caller. The same
+    /// record may be submitted again once its completion was returned.
+    struct async_io_file_op
+    {
+      /// @brief `kind` is ASYNC_IO_OP_READ or ASYNC_IO_OP_WRITE.
+      async_io_op_header header;
       /// @brief The file, attached to the queue the operation goes to.
       file_handle file;
       /// @brief Byte offset. Reading at or past the end of the file
@@ -243,16 +244,37 @@ namespace osprim
       void* buffer;
       /// @brief Bytes to transfer, at most FILE_IO_MAX.
       uint32_t size;
-      async_io_op_kind kind;
-      /// @brief Free for the caller: not read or written by the library.
-      void* user;
+    };
 
-      // Completion
+    /// @brief How an operation ended. Each value says which kinds produce it.
+    enum class async_io_result : uint8_t
+    {
+      ASYNC_IO_OK, ///< Any kind. READ, WRITE: `transferred` < `size` at the end of the file (READ), or when space ran out (WRITE)
+      ASYNC_IO_CANCELED, ///< Any kind: async_io_queue_cancel() stopped it (`transferred` may be > 0)
+      ASYNC_IO_NO_SPACE,       ///< WRITE: disk full or quota reached
+      ASYNC_IO_FILE_TOO_LARGE, ///< WRITE: above the filesystem's file size limit
+      ASYNC_IO_IO_ERROR,       ///< READ, WRITE: the device failed
+      ASYNC_IO_MISALIGNED, ///< READ, WRITE: unbuffered file and unaligned offset, size or buffer
+      ASYNC_IO_SYSTEM_ERROR, ///< Any kind: any other refusal (see native_code)
+    };
 
-      /// @brief How the operation ended (valid once returned by a wait).
-      status<async_io_op_result> result;
-      /// @brief Bytes transferred (valid once returned by a wait).
+    /// @brief One finished operation, as async_io_queue_wait() returns it.
+    struct async_io_completion
+    {
+      /// @brief The operation: the struct its `kind` names starts here.
+      /// It is no longer in flight and belongs to the caller again.
+      async_io_op_header* op;
+      status<async_io_result> result;
+      /// @brief Bytes transferred.
       uint32_t transferred;
+      /// @brief The accepted socket (socket accept operations only).
+      native_socket_t accepted;
+      /// @brief The buffer the kernel picked (operations using a buffer
+      /// pool only).
+      uint16_t buffer_id;
+      /// @brief The operation keeps running and will complete again
+      /// (multishot operations only).
+      bool more;
     };
 
     /*****************************/
@@ -273,11 +295,13 @@ namespace osprim
     /// On return, `ops[0..submitted)` are in flight and complete through
     /// async_io_queue_wait(); the others were not started and stay the
     /// caller's. May block (see the rules above).
-    /// @pre Called by the owner; each op not in flight, its file attached
-    /// to `q`, `size` <= FILE_IO_MAX, `offset` + `size` <= INT64_MAX,
-    /// unbuffered files aligned (checked in tracked builds)
+    /// @pre Called by the owner; each op not in flight, the header of the
+    /// struct its `kind` names. File operations: the file attached to `q`,
+    /// `size` <= FILE_IO_MAX, `offset` + `size` <= INT64_MAX, unbuffered
+    /// files aligned (checked in tracked builds)
     OSPRIM_API status<async_io_submit_result> async_io_queue_submit(
-        async_io_queue& q, async_io_op* const* ops, size_t count, size_t& submitted,
+        async_io_queue& q, async_io_op_header* const* ops, size_t count,
+        size_t& submitted,
         std::source_location loc = std::source_location::current()) noexcept;
 
     /*****************************/
@@ -300,17 +324,17 @@ namespace osprim
       ASYNC_IO_WAIT_SYSTEM_ERROR,
     };
 
-    /// @brief Collects up to `capacity` completed operations into `out`,
-    /// waiting until at least `min_count` have completed, a wake, or
-    /// `deadline`. `min_count` 0 collects what is ready without blocking.
-    /// Does not loop: returns early on a wake or an interruption.
-    /// Operations written to `out` are no longer in flight and belong to
-    /// the caller again, with `result` and `transferred` set.
+    /// @brief Collects up to `capacity` completions into `out`, one per
+    /// finished operation, waiting until at least `min_count` have
+    /// completed, a wake, or `deadline`. `min_count` 0 collects what is
+    /// ready without blocking. Does not loop: returns early on a wake or an
+    /// interruption. The operations named in `out` are no longer in flight
+    /// and belong to the caller again.
     /// @param deadline awake_instant::forever() to wait without deadline
     /// @pre Called by the owner; `min_count` <= `capacity`
     OSPRIM_API status<async_io_wait_result> async_io_queue_wait(
-        async_io_queue& q, async_io_op** out, size_t capacity, size_t min_count,
-        awake_instant deadline, size_t& count) noexcept;
+        async_io_queue& q, async_io_completion* out, size_t capacity,
+        size_t min_count, awake_instant deadline, size_t& count) noexcept;
 
     /*****************************/
     /* CANCELLATION AND WAKING   */
@@ -324,7 +348,7 @@ namespace osprim
     /// @pre Called by the owner; `op` in flight on `q`, and not cancelled
     /// already
     OSPRIM_API void async_io_queue_cancel(
-        async_io_queue& q, async_io_op& op) noexcept;
+        async_io_queue& q, async_io_op_header& op) noexcept;
 
     /// @brief Makes the owner's current or next async_io_queue_wait()
     /// return early (OK). Wakes coalesce: several before a wait make one

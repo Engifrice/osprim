@@ -84,34 +84,68 @@ namespace
     REQUIRE(s.ok());
   }
 
-  async_io_op make_op(
+  /// @brief A file operation, and the result of its completion as
+  /// collect() stores it back (the library writes only the completion).
+  struct test_op
+  {
+    async_io_file_op op;
+    status<async_io_result> result;
+    uint32_t transferred;
+  };
+
+  test_op make_op(
       osprim::file_handle h, async_io_op_kind kind, uint64_t offset, void* buffer,
       size_t size)
   {
-    async_io_op op{};
-    op.file   = h;
-    op.offset = offset;
-    op.buffer = buffer;
-    op.size   = static_cast<uint32_t>(size);
-    op.kind   = kind;
-    return op;
+    test_op t{};
+    t.op.header.kind = kind;
+    t.op.file        = h;
+    t.op.offset      = offset;
+    t.op.buffer      = buffer;
+    t.op.size        = static_cast<uint32_t>(size);
+    return t;
+  }
+
+  /// @brief The headers to submit.
+  std::vector<async_io_op_header*> headers_of(const std::vector<test_op*>& ops)
+  {
+    std::vector<async_io_op_header*> h;
+    for (test_op* t : ops)
+      h.push_back(&t->op.header);
+    return h;
+  }
+
+  /// @brief The test_op a completion names, its result stored in it.
+  test_op* finish(const async_io_completion& c)
+  {
+    // The header is the first member of the file operation, itself the
+    // first member of test_op
+    auto* t        = reinterpret_cast<test_op*>(c.op);
+    t->result      = c.result;
+    t->transferred = c.transferred;
+    CHECK(c.accepted == native_socket_t{});
+    CHECK(c.buffer_id == 0);
+    CHECK_FALSE(c.more);
+    return t;
   }
 
   /// @brief Submits every operation, requiring that all are accepted.
-  void submit_all(async_io_queue& q, std::vector<async_io_op*>& ops)
+  void submit_all(async_io_queue& q, std::vector<test_op*>& ops)
   {
-    size_t submitted = 0;
-    const auto s     = async_io_queue_submit(q, ops.data(), ops.size(), submitted);
+    std::vector<async_io_op_header*> headers = headers_of(ops);
+    size_t submitted                         = 0;
+    const auto s =
+        async_io_queue_submit(q, headers.data(), headers.size(), submitted);
     INFO("native code: " << s.native_code);
     REQUIRE(s.ok());
     REQUIRE(submitted == ops.size());
   }
 
   /// @brief Collects exactly `n` completions (10 s at most).
-  std::vector<async_io_op*> collect(async_io_queue& q, size_t n)
+  std::vector<test_op*> collect(async_io_queue& q, size_t n)
   {
-    std::vector<async_io_op*> done;
-    std::vector<async_io_op*> out(n == 0 ? 1 : n);
+    std::vector<test_op*> done;
+    std::vector<async_io_completion> out(n == 0 ? 1 : n);
     const awake_instant deadline = deadline_after(10'000 * MS);
     while (done.size() < n)
     {
@@ -122,8 +156,8 @@ namespace
       INFO("native code: " << s.native_code);
       REQUIRE(s.result != async_io_wait_result::ASYNC_IO_WAIT_SYSTEM_ERROR);
       REQUIRE(count <= missing);
-      done.insert(
-          done.end(), out.begin(), out.begin() + static_cast<ptrdiff_t>(count));
+      for (size_t i = 0; i < count; ++i)
+        done.push_back(finish(out[i]));
       if (s.result == async_io_wait_result::ASYNC_IO_WAIT_TIMED_OUT)
         break;
     }
@@ -134,7 +168,7 @@ namespace
   /// @brief Collects whatever is ready without blocking.
   size_t ready_count(async_io_queue& q)
   {
-    async_io_op* out[16];
+    async_io_completion out[16];
     size_t count = 0;
     const auto s = async_io_queue_wait(q, out, 16, 0, awake_now(), count);
     CHECK(s.ok());
@@ -165,21 +199,21 @@ TEST_CASE("async_io: reads and writes")
 
   // N reads in one batch, in reverse order of offsets
   std::vector<unsigned char> data(CHUNK * N);
-  std::vector<async_io_op> ops(N);
-  std::vector<async_io_op*> ptrs(N);
+  std::vector<test_op> ops(N);
+  std::vector<test_op*> ptrs(N);
   for (size_t i = 0; i < N; ++i)
   {
     const size_t k = N - 1 - i;
     ops[i]         = make_op(
         h, async_io_op_kind::ASYNC_IO_OP_READ, k * CHUNK, data.data() + k * CHUNK,
         CHUNK);
-    ops[i].user = &ops[i];
+    ops[i].op.header.user = &ops[i];
     ptrs[i]     = &ops[i];
   }
   submit_all(q, ptrs);
-  for (async_io_op* op : collect(q, N))
+  for (test_op* op : collect(q, N))
   {
-    CHECK(op->user == op);
+    CHECK(op->op.header.user == op);
     CHECK(op->result.ok());
     CHECK(op->transferred == CHUNK);
   }
@@ -187,7 +221,7 @@ TEST_CASE("async_io: reads and writes")
 
   // Overwrite every other chunk
   std::vector<unsigned char> ones(CHUNK * N, 0x5a);
-  std::vector<async_io_op*> writes;
+  std::vector<test_op*> writes;
   for (size_t k = 0; k < N; k += 2)
   {
     ops[k] = make_op(
@@ -195,7 +229,7 @@ TEST_CASE("async_io: reads and writes")
     writes.push_back(&ops[k]);
   }
   submit_all(q, writes);
-  for (async_io_op* op : collect(q, writes.size()))
+  for (test_op* op : collect(q, writes.size()))
   {
     CHECK(op->result.ok());
     CHECK(op->transferred == CHUNK);
@@ -213,7 +247,7 @@ TEST_CASE("async_io: reads and writes")
   // Writing past the end grows the file
   ops[0] = make_op(
       h, async_io_op_kind::ASYNC_IO_OP_WRITE, CHUNK * N + 100, ones.data(), 10);
-  std::vector<async_io_op*> grow{&ops[0]};
+  std::vector<test_op*> grow{&ops[0]};
   submit_all(q, grow);
   CHECK(collect(q, 1)[0]->result.ok());
   file_info info{};
@@ -237,13 +271,13 @@ TEST_CASE("async_io: end of file")
   unsigned char a[32] = {};
   unsigned char b[32] = {};
   unsigned char c[32] = {};
-  async_io_op straddle =
+  test_op straddle =
       make_op(h, async_io_op_kind::ASYNC_IO_OP_READ, 4, a, sizeof(a));
-  async_io_op at_end =
+  test_op at_end =
       make_op(h, async_io_op_kind::ASYNC_IO_OP_READ, 10, b, sizeof(b));
-  async_io_op past =
+  test_op past =
       make_op(h, async_io_op_kind::ASYNC_IO_OP_READ, 1000, c, sizeof(c));
-  std::vector<async_io_op*> ops{&straddle, &at_end, &past};
+  std::vector<test_op*> ops{&straddle, &at_end, &past};
   submit_all(q, ops);
   collect(q, 3);
   CHECK(straddle.result.ok());
@@ -267,8 +301,8 @@ TEST_CASE("async_io: capacity and partial collection")
   osprim::file_handle h = make_pattern_file(dir.path("capacity.bin"), 600);
   attach_ok(q, h);
   unsigned char buf[6][100] = {};
-  std::vector<async_io_op> ops(6);
-  std::vector<async_io_op*> ptrs(6);
+  std::vector<test_op> ops(6);
+  std::vector<test_op*> ptrs(6);
   for (size_t i = 0; i < 6; ++i)
   {
     ops[i]  = make_op(h, async_io_op_kind::ASYNC_IO_OP_READ, i * 100, buf[i], 100);
@@ -276,19 +310,20 @@ TEST_CASE("async_io: capacity and partial collection")
   }
 
   // Submission stops at the capacity
-  size_t submitted = 0;
-  REQUIRE(async_io_queue_submit(q, ptrs.data(), 6, submitted).ok());
+  std::vector<async_io_op_header*> headers = headers_of(ptrs);
+  size_t submitted                         = 0;
+  REQUIRE(async_io_queue_submit(q, headers.data(), 6, submitted).ok());
   CHECK(submitted == 4);
   size_t again = 0;
-  REQUIRE(async_io_queue_submit(q, ptrs.data() + 4, 2, again).ok());
+  REQUIRE(async_io_queue_submit(q, headers.data() + 4, 2, again).ok());
   CHECK(again == 0); // still full
 
   // Collect fewer than are done: the rest stays for the next wait
   CHECK(collect(q, 1).size() == 1);
-  REQUIRE(async_io_queue_submit(q, ptrs.data() + 4, 2, again).ok());
+  REQUIRE(async_io_queue_submit(q, headers.data() + 4, 2, again).ok());
   CHECK(again == 1);
   CHECK(collect(q, 3).size() == 3);
-  REQUIRE(async_io_queue_submit(q, ptrs.data() + 5, 1, again).ok());
+  REQUIRE(async_io_queue_submit(q, headers.data() + 5, 1, again).ok());
   CHECK(again == 1);
   CHECK(collect(q, 2).size() == 2);
   for (size_t i = 0; i < 6; ++i)
@@ -313,8 +348,8 @@ TEST_CASE("async_io: large batches")
   osprim::file_handle h = make_pattern_file(dir.path("batch.bin"), N * SIZE);
   attach_ok(q, h);
   std::vector<unsigned char> data(N * SIZE);
-  std::vector<async_io_op> ops(N);
-  std::vector<async_io_op*> ptrs(N);
+  std::vector<test_op> ops(N);
+  std::vector<test_op*> ptrs(N);
   for (size_t i = 0; i < N; ++i)
   {
     ops[i] = make_op(
@@ -323,7 +358,7 @@ TEST_CASE("async_io: large batches")
     ptrs[i] = &ops[i];
   }
   submit_all(q, ptrs);
-  std::vector<async_io_op*> out(N);
+  std::vector<async_io_completion> out(N);
   size_t count = 0;
   const auto w =
       async_io_queue_wait(q, out.data(), N, N, deadline_after(10'000 * MS), count);
@@ -342,7 +377,7 @@ TEST_CASE("async_io: deadlines")
   async_io_queue q{};
   if (!create_queue(q))
     return;
-  async_io_op* out[4];
+  async_io_completion out[4];
   size_t count = 0;
 
   // Nothing in flight, min_count 0: returns at once
@@ -367,11 +402,11 @@ TEST_CASE("async_io: deadlines")
   osprim::file_handle h = make_pattern_file(dir.path("ready.bin"), 2 * SIZE);
   attach_ok(q, h);
   std::vector<unsigned char> data(2 * SIZE);
-  async_io_op a =
+  test_op a =
       make_op(h, async_io_op_kind::ASYNC_IO_OP_READ, 0, data.data(), SIZE);
-  async_io_op b =
+  test_op b =
       make_op(h, async_io_op_kind::ASYNC_IO_OP_READ, SIZE, data.data() + SIZE, SIZE);
-  std::vector<async_io_op*> ops{&a, &b};
+  std::vector<test_op*> ops{&a, &b};
   submit_all(q, ops);
   // Two small reads of cached data: finished long before this
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -398,7 +433,7 @@ TEST_CASE("async_io: wakes")
   async_io_queue q{};
   if (!create_queue(q))
     return;
-  async_io_op* out[4];
+  async_io_completion out[4];
   size_t count = 0;
 
   // Sent before the wait: never lost. Several coalesce into one return.
@@ -458,9 +493,9 @@ TEST_CASE("async_io: a wake ends a wait that has collected part of its count")
   osprim::file_handle h = make_pattern_file(dir.path("partial.bin"), SIZE);
   attach_ok(q, h);
   std::vector<unsigned char> data(SIZE);
-  async_io_op op =
+  test_op op =
       make_op(h, async_io_op_kind::ASYNC_IO_OP_READ, 0, data.data(), SIZE);
-  std::vector<async_io_op*> ops{&op};
+  std::vector<test_op*> ops{&op};
   submit_all(q, ops);
 
   // One operation in flight, three asked for: only the wake can end the wait
@@ -470,7 +505,7 @@ TEST_CASE("async_io: a wake ends a wait that has collected part of its count")
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         async_io_queue_wake(q);
       });
-  async_io_op* out[4];
+  async_io_completion out[4];
   size_t count                 = 0;
   const awake_instant deadline = deadline_after(10'000 * MS);
   const auto w                 = async_io_queue_wait(q, out, 4, 3, deadline, count);
@@ -496,16 +531,16 @@ TEST_CASE("async_io: cancellation completes exactly once")
   osprim::file_handle h = make_pattern_file(dir.path("cancel.bin"), SIZE);
   attach_ok(q, h);
   std::vector<unsigned char> data(SIZE);
-  async_io_op op =
+  test_op op =
       make_op(h, async_io_op_kind::ASYNC_IO_OP_READ, 0, data.data(), SIZE);
-  std::vector<async_io_op*> ops{&op};
+  std::vector<test_op*> ops{&op};
   submit_all(q, ops);
-  async_io_queue_cancel(q, op);
+  async_io_queue_cancel(q, op.op.header);
   CHECK(collect(q, 1)[0] == &op);
   // Regular files usually finish first: either outcome is valid
   CHECK(
       (op.result.ok()
-       || op.result.result == async_io_op_result::ASYNC_IO_OP_CANCELED));
+       || op.result.result == async_io_result::ASYNC_IO_CANCELED));
   if (op.result.ok())
     CHECK(op.transferred == SIZE);
   CHECK(ready_count(q) == 0); // no second completion
@@ -531,14 +566,14 @@ TEST_CASE("async_io: failures arrive as completions")
   const int before = osprim_test_assert_failures.load();
 #endif
   unsigned char b[4] = {1, 2, 3, 4};
-  async_io_op op     = make_op(h, async_io_op_kind::ASYNC_IO_OP_WRITE, 0, b, 4);
-  std::vector<async_io_op*> ops{&op};
+  test_op op         = make_op(h, async_io_op_kind::ASYNC_IO_OP_WRITE, 0, b, 4);
+  std::vector<test_op*> ops{&op};
   submit_all(q, ops);
 #if defined(OSPRIM_TEST_USER_CONFIG)
   CHECK(osprim_test_assert_failures.load() == before + (tracking_compiled ? 1 : 0));
 #endif
   CHECK(collect(q, 1)[0] == &op);
-  CHECK(op.result.result == async_io_op_result::ASYNC_IO_OP_SYSTEM_ERROR);
+  CHECK(op.result.result == async_io_result::ASYNC_IO_SYSTEM_ERROR);
   CHECK(op.result.native_code != 0);
   CHECK(op.transferred == 0);
   file_close(h);
@@ -580,8 +615,8 @@ TEST_CASE("async_io: unbuffered files")
   aligned_buffer in(4 * block, block);
   fill_pattern(out.data(), 4 * block, 0);
 
-  std::vector<async_io_op> ops(4);
-  std::vector<async_io_op*> ptrs(4);
+  std::vector<test_op> ops(4);
+  std::vector<test_op*> ptrs(4);
   for (size_t i = 0; i < 4; ++i)
   {
     ops[i] = make_op(
@@ -590,7 +625,7 @@ TEST_CASE("async_io: unbuffered files")
     ptrs[i] = &ops[i];
   }
   submit_all(q, ptrs);
-  for (async_io_op* op : collect(q, 4))
+  for (test_op* op : collect(q, 4))
   {
     CHECK(op->result.ok());
     CHECK(op->transferred == block);
@@ -600,7 +635,7 @@ TEST_CASE("async_io: unbuffered files")
         h, async_io_op_kind::ASYNC_IO_OP_READ, i * block, in.data() + i * block,
         block);
   submit_all(q, ptrs);
-  for (async_io_op* op : collect(q, 4))
+  for (test_op* op : collect(q, 4))
   {
     CHECK(op->result.ok());
     CHECK(op->transferred == block);

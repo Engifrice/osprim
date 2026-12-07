@@ -93,8 +93,8 @@ namespace osprim
     }
 
     status<async_io_submit_result> async_io_queue_submit(
-        async_io_queue& q, async_io_op* const* ops, size_t count, size_t& submitted,
-        std::source_location loc) noexcept
+        async_io_queue& q, async_io_op_header* const* ops, size_t count,
+        size_t& submitted, std::source_location loc) noexcept
     {
       (void)loc;
       OSPRIM_ASSERT(
@@ -104,10 +104,14 @@ namespace osprim
   #endif
       for (size_t i = 0; i < count; ++i)
       {
-        const async_io_op* op = ops[i];
+        OSPRIM_ASSERT(ops[i] != nullptr, "osprim::async_io_queue_submit: null op");
+        OSPRIM_ASSERT(
+            ops[i]->kind == async_io_op_kind::ASYNC_IO_OP_READ
+                || ops[i]->kind == async_io_op_kind::ASYNC_IO_OP_WRITE,
+            "osprim::async_io_queue_submit: invalid kind");
+        const async_io_file_op* op = &detail::async_io_file_op_of(*ops[i]);
         (void)
             op; // only read by OSPRIM_ASSERT and tracking, which may be compiled out
-        OSPRIM_ASSERT(op != nullptr, "osprim::async_io_queue_submit: null op");
         OSPRIM_ASSERT(
             op->size <= FILE_IO_MAX,
             "osprim::async_io_queue_submit: size above FILE_IO_MAX");
@@ -117,15 +121,11 @@ namespace osprim
         OSPRIM_ASSERT(
             op->buffer != nullptr || op->size == 0,
             "osprim::async_io_queue_submit: null buffer");
-        OSPRIM_ASSERT(
-            op->kind == async_io_op_kind::ASYNC_IO_OP_READ
-                || op->kind == async_io_op_kind::ASYNC_IO_OP_WRITE,
-            "osprim::async_io_queue_submit: invalid kind");
   #if OSPRIM_TRACKING
         check_attached(op->file, id);
         detail::file_check_io(
             op->file, op->offset, op->buffer, op->size,
-            op->kind == async_io_op_kind::ASYNC_IO_OP_WRITE);
+            op->header.kind == async_io_op_kind::ASYNC_IO_OP_WRITE);
   #endif
       }
       submitted = 0;
@@ -133,8 +133,8 @@ namespace osprim
     }
 
     status<async_io_wait_result> async_io_queue_wait(
-        async_io_queue& q, async_io_op** out, size_t capacity, size_t min_count,
-        awake_instant deadline, size_t& count) noexcept
+        async_io_queue& q, async_io_completion* out, size_t capacity,
+        size_t min_count, awake_instant deadline, size_t& count) noexcept
     {
       OSPRIM_ASSERT(
           min_count <= capacity,
@@ -146,7 +146,7 @@ namespace osprim
           q, out, capacity, min_count, deadline, &count);
     }
 
-    void async_io_queue_cancel(async_io_queue& q, async_io_op& op) noexcept
+    void async_io_queue_cancel(async_io_queue& q, async_io_op_header& op) noexcept
     {
       detail::platform_async_io_cancel(q, op);
     }
@@ -190,8 +190,8 @@ namespace osprim
     }
 
     status<async_io_submit_result> async_io_queue_submit(
-        async_io_queue& q, async_io_op* const* ops, size_t count, size_t& submitted,
-        std::source_location loc) noexcept
+        async_io_queue& q, async_io_op_header* const* ops, size_t count,
+        size_t& submitted, std::source_location loc) noexcept
     {
       (void)q;
       (void)ops;
@@ -205,8 +205,8 @@ namespace osprim
     }
 
     status<async_io_wait_result> async_io_queue_wait(
-        async_io_queue& q, async_io_op** out, size_t capacity, size_t min_count,
-        awake_instant deadline, size_t& count) noexcept
+        async_io_queue& q, async_io_completion* out, size_t capacity,
+        size_t min_count, awake_instant deadline, size_t& count) noexcept
     {
       (void)q;
       (void)out;
@@ -220,7 +220,7 @@ namespace osprim
           native_error_kind::NATIVE_ERROR_NONE, 0};
     }
 
-    void async_io_queue_cancel(async_io_queue& q, async_io_op& op) noexcept
+    void async_io_queue_cancel(async_io_queue& q, async_io_op_header& op) noexcept
     {
       (void)q;
       (void)op;

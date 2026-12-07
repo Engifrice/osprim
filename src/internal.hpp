@@ -767,11 +767,20 @@ namespace osprim
         return std::launder(reinterpret_cast<T*>(q.native));
       }
 
-      /// @brief The operation whose native bytes start at `native`.
-      inline async_io_op* async_io_op_from_native(void* native) noexcept
+      /// @brief The operation header whose native bytes start at `native`.
+      inline async_io_op_header* async_io_op_from_native(void* native) noexcept
       {
-        return reinterpret_cast<async_io_op*>(
-            static_cast<unsigned char*>(native) - offsetof(async_io_op, native));
+        return reinterpret_cast<async_io_op_header*>(
+            static_cast<unsigned char*>(native)
+            - offsetof(async_io_op_header, native));
+      }
+
+      /// @brief The file operation an operation header starts.
+      /// @pre `op.kind` is ASYNC_IO_OP_READ or ASYNC_IO_OP_WRITE
+      inline async_io_file_op& async_io_file_op_of(async_io_op_header& op) noexcept
+      {
+        static_assert(offsetof(async_io_file_op, header) == 0);
+        return *reinterpret_cast<async_io_file_op*>(&op);
       }
 
 #if OSPRIM_OS_WINDOWS || OSPRIM_OS_LINUX
@@ -789,12 +798,13 @@ namespace osprim
       status<async_io_attach_result> platform_async_io_attach(
           async_io_queue& q, native_file_t file) noexcept;
       status<async_io_submit_result> platform_async_io_submit(
-          async_io_queue& q, async_io_op* const* ops, size_t count,
+          async_io_queue& q, async_io_op_header* const* ops, size_t count,
           size_t* submitted) noexcept;
       status<async_io_wait_result> platform_async_io_wait(
-          async_io_queue& q, async_io_op** out, size_t capacity, size_t min_count,
-          awake_instant deadline, size_t* count) noexcept;
-      void platform_async_io_cancel(async_io_queue& q, async_io_op& op) noexcept;
+          async_io_queue& q, async_io_completion* out, size_t capacity,
+          size_t min_count, awake_instant deadline, size_t* count) noexcept;
+      void platform_async_io_cancel(
+          async_io_queue& q, async_io_op_header& op) noexcept;
       void platform_async_io_wake(async_io_queue& q) noexcept;
 #endif
 
@@ -982,7 +992,8 @@ namespace osprim
       /* READINESS QUEUES          */
       /*****************************/
 
-      inline constexpr const char* SOCKET_READY_QUEUE_TRACK_TYPE = "socket_ready_queue";
+      inline constexpr const char* SOCKET_READY_QUEUE_TRACK_TYPE =
+          "socket_ready_queue";
 
       /// @brief The backend state stored in a queue's native bytes.
       template<class T>
@@ -993,7 +1004,7 @@ namespace osprim
         return std::launder(reinterpret_cast<T*>(q.native));
       }
 
-  #if OSPRIM_OS_LINUX || OSPRIM_OS_ANDROID || OSPRIM_OS_APPLE
+#if OSPRIM_OS_LINUX || OSPRIM_OS_ANDROID || OSPRIM_OS_APPLE
       // Implemented by socket_ready_linux.cpp (epoll) and
       // socket_ready_apple.cpp (kqueue). Arguments are validated by
       // socket_ready.cpp.
@@ -1015,7 +1026,7 @@ namespace osprim
           socket_ready_queue& q, socket_ready_event* events, size_t capacity,
           awake_instant deadline, size_t* count) noexcept;
       void platform_socket_ready_wake(socket_ready_queue& q) noexcept;
-  #endif
+#endif
 
       /*****************************/
       /* WAIT                      */

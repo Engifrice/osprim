@@ -5,7 +5,7 @@
  * - Attaching binds the file to the port (CreateIoCompletionPort, key
  *   KEY_IO). The blocking calls of file_windows.cpp keep working on it:
  *   their events carry the low bit, so no packet reaches the port.
- * - An operation's OVERLAPPED lives in async_io_op::native, with no event:
+ * - An operation's OVERLAPPED lives in async_io_op_header::native, with no event:
  *   the kernel queues a packet when it completes. Successes during
  *   submission queue one too (FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is never
  *   set: it would change the file object for every user).
@@ -91,7 +91,7 @@ namespace osprim
         return detail::async_io_state<iocp_queue>(q);
       }
 
-      OVERLAPPED* overlapped_of(async_io_op& op) noexcept
+      OVERLAPPED* overlapped_of(async_io_op_header& op) noexcept
       {
         return std::launder(reinterpret_cast<OVERLAPPED*>(op.native));
       }
@@ -116,48 +116,51 @@ namespace osprim
       }
 
       /// @brief The result of an operation that failed with `e`.
-      status<async_io_op_result> op_error(DWORD e) noexcept
+      status<async_io_result> op_error(DWORD e) noexcept
       {
-        using R = async_io_op_result;
+        using R = async_io_result;
         if (e == ERROR_OPERATION_ABORTED)
-          return fail(R::ASYNC_IO_OP_CANCELED, e);
+          return fail(R::ASYNC_IO_CANCELED, e);
         if (is_no_space(e))
-          return fail(R::ASYNC_IO_OP_NO_SPACE, e);
+          return fail(R::ASYNC_IO_NO_SPACE, e);
         if (e == ERROR_FILE_TOO_LARGE)
-          return fail(R::ASYNC_IO_OP_FILE_TOO_LARGE, e);
+          return fail(R::ASYNC_IO_FILE_TOO_LARGE, e);
         if (is_io_error(e))
-          return fail(R::ASYNC_IO_OP_IO_ERROR, e);
+          return fail(R::ASYNC_IO_IO_ERROR, e);
         if (e == ERROR_INVALID_PARAMETER)
-          return fail(R::ASYNC_IO_OP_MISALIGNED, e);
-        return fail(R::ASYNC_IO_OP_SYSTEM_ERROR, e);
+          return fail(R::ASYNC_IO_MISALIGNED, e);
+        return fail(R::ASYNC_IO_SYSTEM_ERROR, e);
       }
 
-      /// @brief Writes the result of an operation taken from the port.
-      void complete(async_io_op& op, ULONG_PTR key, DWORD bytes) noexcept
+      /// @brief The completion of an operation taken from the port.
+      async_io_completion complete(
+          async_io_op_header& op, ULONG_PTR key, DWORD bytes) noexcept
       {
+        async_io_completion c{};
+        c.op           = &op;
         OVERLAPPED* ov = overlapped_of(op);
-        op.result      = {};
-        op.transferred = 0;
         DWORD e        = 0;
         if (key == KEY_FAILED)
           e = static_cast<DWORD>(ov->Internal);
         else
         {
-          DWORD n = 0;
-          if (::GetOverlappedResult(as_handle(op.file.native), ov, &n, FALSE))
+          const async_io_file_op& f = detail::async_io_file_op_of(op);
+          DWORD n                   = 0;
+          if (::GetOverlappedResult(as_handle(f.file.native), ov, &n, FALSE))
           {
-            op.transferred = n;
-            return;
+            c.transferred = n;
+            return c;
           }
-          e              = ::GetLastError();
-          op.transferred = bytes; // what a cancelled transfer moved
+          e             = ::GetLastError();
+          c.transferred = bytes; // what a cancelled transfer moved
         }
         if (e == ERROR_HANDLE_EOF)
         {
-          op.transferred = 0; // reading at or past the end: OK, 0 bytes
-          return;
+          c.transferred = 0; // reading at or past the end: OK, 0 bytes
+          return c;
         }
-        op.result = op_error(e);
+        c.result = op_error(e);
+        return c;
       }
 
       /// @brief Milliseconds from now until `deadline`, rounded up.
@@ -241,19 +244,20 @@ namespace osprim
       }
 
       status<async_io_submit_result> platform_async_io_submit(
-          async_io_queue& q, async_io_op* const* ops, size_t count,
+          async_io_queue& q, async_io_op_header* const* ops, size_t count,
           size_t* submitted) noexcept
       {
         iocp_queue* s = state(q);
         size_t i      = 0;
         for (; i < count && s->in_flight < s->capacity; ++i)
         {
-          async_io_op& op    = *ops[i];
-          OVERLAPPED* ov     = new (op.native) OVERLAPPED{};
-          ov->Offset         = static_cast<DWORD>(op.offset);
-          ov->OffsetHigh     = static_cast<DWORD>(op.offset >> 32);
-          const HANDLE h     = as_handle(op.file.native);
-          const BOOL started = op.kind == async_io_op_kind::ASYNC_IO_OP_READ
+          async_io_op_header& hd = *ops[i];
+          async_io_file_op& op   = detail::async_io_file_op_of(hd);
+          OVERLAPPED* ov         = new (hd.native) OVERLAPPED{};
+          ov->Offset             = static_cast<DWORD>(op.offset);
+          ov->OffsetHigh         = static_cast<DWORD>(op.offset >> 32);
+          const HANDLE h         = as_handle(op.file.native);
+          const BOOL started = hd.kind == async_io_op_kind::ASYNC_IO_OP_READ
                                    ? ::ReadFile(h, op.buffer, op.size, nullptr, ov)
                                    : ::WriteFile(h, op.buffer, op.size, nullptr, ov);
           if (!started)
@@ -279,8 +283,8 @@ namespace osprim
       }
 
       status<async_io_wait_result> platform_async_io_wait(
-          async_io_queue& q, async_io_op** out, size_t capacity, size_t min_count,
-          awake_instant deadline, size_t* count) noexcept
+          async_io_queue& q, async_io_completion* out, size_t capacity,
+          size_t min_count, awake_instant deadline, size_t* count) noexcept
       {
         using R       = async_io_wait_result;
         iocp_queue* s = state(q);
@@ -335,10 +339,10 @@ namespace osprim
               woken = true;
               continue;
             }
-            async_io_op* op = async_io_op_from_native(entry.lpOverlapped);
-            complete(*op, entry.lpCompletionKey, entry.dwNumberOfBytesTransferred);
+            async_io_op_header* op = async_io_op_from_native(entry.lpOverlapped);
+            out[n++]               = complete(
+                *op, entry.lpCompletionKey, entry.dwNumberOfBytesTransferred);
             --s->in_flight;
-            out[n++] = op;
           }
           // Satisfied: keep collecting only while full batches say more is ready
           if ((n >= min_count || woken) && removed < ask)
@@ -356,11 +360,14 @@ namespace osprim
         return {};
       }
 
-      void platform_async_io_cancel(async_io_queue& q, async_io_op& op) noexcept
+      void platform_async_io_cancel(
+          async_io_queue& q, async_io_op_header& op) noexcept
       {
         (void)q;
         // FALSE with ERROR_NOT_FOUND: already finished, its packet is queued
-        ::CancelIoEx(as_handle(op.file.native), overlapped_of(op));
+        ::CancelIoEx(
+            as_handle(detail::async_io_file_op_of(op).file.native),
+            overlapped_of(op));
       }
 
       void platform_async_io_wake(async_io_queue& q) noexcept

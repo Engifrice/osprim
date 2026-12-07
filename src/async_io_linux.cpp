@@ -23,8 +23,8 @@
  *   the next io_uring_enter: submission, waits, or a full queue. Entries
  *   the kernel did not take (an interrupted submission) stay queued and go
  *   with the next call, so a submitted operation always completes.
- * - user_data is the async_io_op address; internal entries use small odd
- *   values no operation can have (UD_WAKE, UD_CANCEL).
+ * - user_data is the operation header's address; internal entries use
+ *   small odd values no header can have (UD_WAKE, UD_CANCEL).
  * - Wakes: async_io_queue_wake() writes an eventfd that a one-shot poll in
  *   the ring watches (a poll rather than a read: eventfd reads only became
  *   non-blocking for io_uring in 5.12). The owner empties the eventfd,
@@ -140,7 +140,7 @@ namespace osprim
       };
 
       /// @brief user_data of the wake poll and of cancellations: odd, so
-      /// never the address of an async_io_op.
+      /// never the address of an operation header (8-aligned).
       constexpr uint64_t UD_WAKE   = 1;
       constexpr uint64_t UD_CANCEL = 3;
 
@@ -255,27 +255,27 @@ namespace osprim
       }
 
       /// @brief The result of an operation that failed with `e`.
-      status<async_io_op_result> op_error(int e) noexcept
+      status<async_io_result> op_error(int e) noexcept
       {
-        using R = async_io_op_result;
+        using R = async_io_result;
         if (e == ECANCELED || e == EINTR)
-          return fail(R::ASYNC_IO_OP_CANCELED, e);
+          return fail(R::ASYNC_IO_CANCELED, e);
         if (e == ENOSPC || e == EDQUOT)
-          return fail(R::ASYNC_IO_OP_NO_SPACE, e);
+          return fail(R::ASYNC_IO_NO_SPACE, e);
         if (e == EFBIG)
-          return fail(R::ASYNC_IO_OP_FILE_TOO_LARGE, e);
+          return fail(R::ASYNC_IO_FILE_TOO_LARGE, e);
         if (e == EIO)
-          return fail(R::ASYNC_IO_OP_IO_ERROR, e);
+          return fail(R::ASYNC_IO_IO_ERROR, e);
         if (e == EINVAL)
-          return fail(R::ASYNC_IO_OP_MISALIGNED, e);
-        return fail(R::ASYNC_IO_OP_SYSTEM_ERROR, e);
+          return fail(R::ASYNC_IO_MISALIGNED, e);
+        return fail(R::ASYNC_IO_SYSTEM_ERROR, e);
       }
 
       /// @brief Takes completions into `out` (from index `n`), handling
       /// internal ones on the way.
-      /// @return The new number of operations in `out`
+      /// @return The new number of completions in `out`
       size_t reap(
-          uring_queue* s, async_io_op** out, size_t capacity, size_t n,
+          uring_queue* s, async_io_completion* out, size_t capacity, size_t n,
           bool* woken) noexcept
       {
         uint32_t head       = *s->cq_khead; // written by this thread only
@@ -299,16 +299,15 @@ namespace osprim
           {
             if (n == capacity)
               break; // the rest stays for the next wait
-            auto* op = reinterpret_cast<async_io_op*>(
+            async_io_completion& c = out[n++];
+            c                      = async_io_completion{};
+            c.op                   = reinterpret_cast<async_io_op_header*>(
                 static_cast<uintptr_t>(cqe.user_data));
-            op->transferred = 0;
-            op->result      = {};
             if (cqe.res >= 0)
-              op->transferred = static_cast<uint32_t>(cqe.res);
+              c.transferred = static_cast<uint32_t>(cqe.res);
             else
-              op->result = op_error(-cqe.res);
+              c.result = op_error(-cqe.res);
             --s->in_flight;
-            out[n++] = op;
           }
           ++head;
         }
@@ -511,7 +510,7 @@ namespace osprim
       }
 
       status<async_io_submit_result> platform_async_io_submit(
-          async_io_queue& q, async_io_op* const* ops, size_t count,
+          async_io_queue& q, async_io_op_header* const* ops, size_t count,
           size_t* submitted) noexcept
       {
         using R        = async_io_submit_result;
@@ -525,14 +524,15 @@ namespace osprim
             *submitted = i;
             return fail(R::ASYNC_IO_SUBMIT_SYSTEM_ERROR, EBUSY);
           }
-          async_io_op& op = *ops[i];
+          async_io_op_header& h = *ops[i];
+          async_io_file_op& op  = detail::async_io_file_op_of(h);
           sqe->opcode =
-              op.kind == async_io_op_kind::ASYNC_IO_OP_READ ? OP_READ : OP_WRITE;
+              h.kind == async_io_op_kind::ASYNC_IO_OP_READ ? OP_READ : OP_WRITE;
           sqe->fd   = op.file.native;
           sqe->off  = op.offset;
           sqe->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(op.buffer));
           sqe->len  = op.size;
-          sqe->user_data = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&op));
+          sqe->user_data = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&h));
           ++s->sq_tail;
           ++s->in_flight;
         }
@@ -547,8 +547,8 @@ namespace osprim
       }
 
       status<async_io_wait_result> platform_async_io_wait(
-          async_io_queue& q, async_io_op** out, size_t capacity, size_t min_count,
-          awake_instant deadline, size_t* count) noexcept
+          async_io_queue& q, async_io_completion* out, size_t capacity,
+          size_t min_count, awake_instant deadline, size_t* count) noexcept
       {
         using R        = async_io_wait_result;
         uring_queue* s = state(q);
@@ -634,7 +634,8 @@ namespace osprim
         return {};
       }
 
-      void platform_async_io_cancel(async_io_queue& q, async_io_op& op) noexcept
+      void platform_async_io_cancel(
+          async_io_queue& q, async_io_op_header& op) noexcept
       {
         uring_queue* s    = state(q);
         io_uring_sqe* sqe = get_sqe(s);
