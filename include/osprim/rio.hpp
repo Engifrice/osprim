@@ -266,7 +266,7 @@ namespace osprim
     {
       RIO_REQUEST_QUEUE_CREATE_OK,
       RIO_REQUEST_QUEUE_CREATE_UNSUPPORTED, ///< RIO_AVAILABLE is false (no system call made), or the provider lacks RIO
-      RIO_REQUEST_QUEUE_CREATE_COMPLETION_QUEUE_FULL, ///< The completion queues lack room for `max_receives` and `max_sends` on top of their other request queues' (room comes back when a socket is closed and its aborted requests are dequeued). Windows reports out of memory the same way
+      RIO_REQUEST_QUEUE_CREATE_COMPLETION_QUEUE_FULL, ///< The completion queues lack room for `max_receives` and `max_sends` on top of their other request queues' (room comes back once a socket is closed and its aborted requests are dequeued, asynchronously: retry shortly after a close). Windows reports out of memory the same way
       RIO_REQUEST_QUEUE_CREATE_NO_RESOURCES,          ///< The OS is out of memory
       RIO_REQUEST_QUEUE_CREATE_SYSTEM_ERROR, ///< Any other refusal (see native_code; WSAEINVAL: not a registered_io socket)
     };

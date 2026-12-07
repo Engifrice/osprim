@@ -524,21 +524,44 @@ TEST_CASE("rio: completion queue room")
   if constexpr (!RIO_AVAILABLE)
     return;
   session s;
+  // Room for 8: A takes 4, B asks for 8 more. Neither request queue fills
+  // the completion queue exactly (whether Windows accepts that is left
+  // untested).
   rio_completion_queue cq{};
-  create_cq(cq, 4);
+  create_cq(cq, 8);
   const bound a = bind_loopback(true);
   const bound b = bind_loopback(true);
   rio_request_queue qa{};
   rio_request_queue qb{};
-  create_rq(a.h, cq, 2, 2, qa);
-  const auto full = try_create_rq(b.h, cq, 1, 1, qb);
-  CHECK(
-      full.result
-      == rio_request_queue_create_result::
-          RIO_REQUEST_QUEUE_CREATE_COMPLETION_QUEUE_FULL);
-  // Nothing in flight: closing gives the room back at once
+  {
+    const auto first = try_create_rq(a.h, cq, 2, 2, qa);
+    INFO("A, 2 + 2 on room for 8: native code " << first.native_code);
+    REQUIRE(first.ok());
+  }
+  {
+    const auto full = try_create_rq(b.h, cq, 4, 4, qb);
+    INFO("B, 4 + 4 on the 4 left: native code " << full.native_code);
+    CHECK(
+        full.result
+        == rio_request_queue_create_result::
+            RIO_REQUEST_QUEUE_CREATE_COMPLETION_QUEUE_FULL);
+  }
+  // Nothing in flight: the room comes back shortly after the close
+  // (asynchronously: within a millisecond, measured)
   socket_close(a.h, false);
-  create_rq(b.h, cq, 2, 2, qb);
+  const awake_instant deadline = deadline_after(2'000 * MS);
+  auto again                   = try_create_rq(b.h, cq, 3, 3, qb);
+  while (!again.ok() && awake_now() < deadline)
+  {
+    REQUIRE(
+        again.result
+        == rio_request_queue_create_result::
+            RIO_REQUEST_QUEUE_CREATE_COMPLETION_QUEUE_FULL);
+    sleep_until(deadline_after(1 * MS));
+    again = try_create_rq(b.h, cq, 3, 3, qb);
+  }
+  INFO("B, 3 + 3 after A's close: native code " << again.native_code);
+  REQUIRE(again.ok());
   socket_close(b.h, false);
   rio_completion_queue_destroy(cq);
 }

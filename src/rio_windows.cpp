@@ -33,8 +33,9 @@
  *   before that gives WSAEALREADY, counted as success.
  * - Request queue creation: WSAENOBUFS is reported as COMPLETION_QUEUE_FULL
  *   (Windows refuses a request queue whose maximum requests exceed the
- *   room left in its completion queues that way; room comes back when a
- *   socket is closed and its aborted requests are dequeued, measured).
+ *   room left in its completion queues that way; room comes back once a
+ *   socket is closed and its aborted requests are dequeued, asynchronously:
+ *   within a millisecond of the close when nothing was in flight, measured).
  *********************************************************************/
 #include "internal.hpp"
 
