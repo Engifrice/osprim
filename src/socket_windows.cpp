@@ -21,6 +21,11 @@
  *   SIO_TIMESTAMPING (build 20348+: the SO_TIMESTAMP control message holds
  *   QPC ticks). Sends set the source with IP_PKTINFO / IPV6_PKTINFO and
  *   the ECN bits with IP_ECN / IPV6_ECN control messages.
+ * - segmentation (USO): UDP_SEND_MSG_SIZE control message per send.
+ *   Merged receive (URO): UDP_RECV_MAX_COALESCED_SIZE turns it on, and the
+ *   UDP_COALESCED_INFO control message gives the segment size. Both
+ *   options answer getsockopt where the stack knows them. Loopback
+ *   segments in software but never merges.
  *********************************************************************/
 #include "internal.hpp"
 
@@ -66,6 +71,15 @@
 #endif
 #ifndef SO_TIMESTAMP
   #define SO_TIMESTAMP 0x300A
+#endif
+#ifndef UDP_SEND_MSG_SIZE
+  #define UDP_SEND_MSG_SIZE 2
+#endif
+#ifndef UDP_RECV_MAX_COALESCED_SIZE
+  #define UDP_RECV_MAX_COALESCED_SIZE 3
+#endif
+#ifndef UDP_COALESCED_INFO
+  #define UDP_COALESCED_INFO 3
 #endif
 #ifndef SIO_TIMESTAMPING
   #define SIO_TIMESTAMPING _WSAIOW(IOC_VENDOR, 235)
@@ -137,12 +151,14 @@ namespace osprim
       constexpr ULONG TIMESTAMPING_RX = 0x1;
 
       /// @brief Control data of one record (aligned for WSACMSGHDR).
+      /// Receive: packet info, ECN, a timestamp and the segment size. Send:
+      /// packet info, ECN and the segment size.
       template<size_t N>
       struct control_room
       {
         alignas(WSACMSGHDR) char bytes[N];
       };
-      using receive_control = control_room<128>;
+      using receive_control = control_room<160>;
       using send_control    = control_room<96>;
 
       /// @brief Appends one control message at `*used`.
@@ -160,12 +176,12 @@ namespace osprim
       }
 
       /// @brief The control data of one datagram to send (source address,
-      /// ECN). Dual-stack sockets take IPv4-level messages for IPv4 traffic.
-      /// @return Its size, 0 if the record needs none
+      /// ECN, segment size). Dual-stack sockets take IPv4-level messages for
+      /// IPv4 traffic. @return Its size, 0 if the record needs none
       size_t fill_send_control(const datagram_send& r, send_control* room) noexcept
       {
         const bool local = !detail::ip_is_unspecified(r.local.address);
-        if (!local && r.ecn == 0)
+        if (!local && r.ecn == 0 && r.segment_size == 0)
           return 0;
         ::memset(room->bytes, 0, sizeof(room->bytes));
         const bool v4 = detail::ip_is_v4_mapped(r.to.address);
@@ -190,6 +206,12 @@ namespace osprim
             push_control(room, &used, IPPROTO_IP, IP_ECN, &value, sizeof(value));
           else
             push_control(room, &used, IPPROTO_IPV6, IPV6_ECN, &value, sizeof(value));
+        }
+        if (r.segment_size != 0)
+        {
+          const DWORD value = r.segment_size;
+          push_control(
+              room, &used, IPPROTO_UDP, UDP_SEND_MSG_SIZE, &value, sizeof(value));
         }
         return used;
       }
@@ -272,12 +294,22 @@ namespace osprim
             r->received_at = timestamp_to_awake(now, static_cast<int64_t>(ticks));
             r->present |= datagram_extra::DATAGRAM_EXTRA_TIMESTAMP;
           }
+          else if (
+              c->cmsg_level == IPPROTO_UDP && c->cmsg_type == UDP_COALESCED_INFO)
+          {
+            DWORD value = 0;
+            ::memcpy(&value, data, sizeof(value));
+            r->segment_size = static_cast<uint16_t>(value);
+          }
         }
       }
 
-      status<datagram_send_result> send_error(int e) noexcept
+      /// @param segmented The record had a segment size
+      status<datagram_send_result> send_error(int e, bool segmented) noexcept
       {
         using R = datagram_send_result;
+        if (segmented && (e == WSAEOPNOTSUPP || e == WSAEINVAL))
+          return fail(R::DATAGRAM_SEND_SEGMENTATION_UNAVAILABLE, e);
         switch (e)
         {
         case WSAEWOULDBLOCK:
@@ -622,6 +654,32 @@ namespace osprim
         return {};
       }
 
+      status<socket_option_result> platform_socket_segmentation_support(
+          socket_handle s, socket_segmentation* out) noexcept
+      {
+        const SOCKET sock = as_socket(s.native);
+        int value         = 0;
+        out->send         = get_int(sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, &value);
+        out->receive =
+            get_int(sock, IPPROTO_UDP, UDP_RECV_MAX_COALESCED_SIZE, &value);
+        return {};
+      }
+
+      status<socket_option_result> platform_socket_set_receive_merging(
+          socket_handle s, bool on) noexcept
+      {
+        // The largest merged payload: the most a UDP datagram can carry
+        constexpr int MERGED_MAX = 65527;
+        if (set_int(
+                as_socket(s.native), IPPROTO_UDP, UDP_RECV_MAX_COALESCED_SIZE,
+                on ? MERGED_MAX : 0))
+          return {};
+        const int e = ::WSAGetLastError();
+        if (e == WSAENOPROTOOPT || e == WSAEINVAL) // the stack has no merging
+          return fail(socket_option_result::SOCKET_OPTION_UNSUPPORTED, e);
+        return fail(socket_option_result::SOCKET_OPTION_SYSTEM_ERROR, e);
+      }
+
       status<datagram_send_result> platform_socket_send_datagrams(
           socket_handle s, const datagram_send* records, size_t count,
           size_t* sent) noexcept
@@ -660,7 +718,7 @@ namespace osprim
           if (::WSASendMsg(sock, &m, 0, &bytes, nullptr, nullptr) != 0)
           {
             *sent = i;
-            return send_error(::WSAGetLastError());
+            return send_error(::WSAGetLastError(), r.segment_size != 0);
           }
         }
         *sent = count;
@@ -715,6 +773,7 @@ namespace osprim
           r.local           = ip_endpoint{};
           r.interface_index = 0;
           r.received_at     = awake_instant{0};
+          r.segment_size    = 0;
           read_control(m, &now, &r);
         }
         *received = count;

@@ -21,6 +21,9 @@
  * | Send or receive UDP datagrams in batches     | socket_send_datagrams(),                |
  * |                                              | socket_receive_datagrams()              |
  * | Arrival address, ECN, receive timestamps     | socket_set_receive_extras()             |
+ * | Send many packets as one buffer (USO, GSO)   | datagram_send::segment_size,            |
+ * |                                              | socket_segmentation_support()           |
+ * | Receive packets merged into one buffer       | socket_set_receive_merging()            |
  * | Call a platform API on the socket            | socket_native()                         |
  *
  * Rules:
@@ -323,6 +326,14 @@ namespace osprim
     /// @brief Most buffers one datagram_send may gather.
     inline constexpr uint32_t SOCKET_GATHER_MAX = 64;
 
+    /// @brief Most packets one segmented datagram_send may be cut into
+    /// (older Linux kernels refuse more than 64; kernels from 2024 on, 128).
+    inline constexpr uint32_t SOCKET_SEGMENTS_MAX = 64;
+
+    /// @brief Smallest receive capacity that never truncates a merged
+    /// buffer (see socket_set_receive_merging()).
+    inline constexpr uint32_t SOCKET_MERGED_MAX = 65535;
+
     /// @brief A piece of memory to send.
     struct socket_buffer
     {
@@ -347,6 +358,13 @@ namespace osprim
       /// @brief ECN codepoint in the two low bits (1 ECT(1), 2 ECT(0),
       /// 3 CE). 0: not ECN-capable, and no control data is sent.
       uint8_t ecn;
+      /// @brief 0: one packet. Otherwise the payload is cut into packets of
+      /// this many bytes (the last one may be shorter), all with the same
+      /// destination, source and ECN, by the kernel or the network card
+      /// (Linux UDP_SEGMENT, Windows UDP_SEND_MSG_SIZE). Where the OS cannot,
+      /// the record fails with SEGMENTATION_UNAVAILABLE and nothing of it is
+      /// sent: send the same bytes as one record per packet instead.
+      uint16_t segment_size;
     };
 
     /// @brief The extras a received datagram can carry (a set of bits).
@@ -419,6 +437,10 @@ namespace osprim
       /// @brief Out: when the OS received it, on the awake clock, never
       /// after the receive call (see socket_set_receive_extras())
       awake_instant received_at;
+      /// @brief Out: 0, or the buffer holds several packets of the same
+      /// sender merged by the OS, each this many bytes but the last (see
+      /// socket_set_receive_merging()). The extras describe the first one.
+      uint16_t segment_size;
     };
 
     /// @brief Turns the receive extras in `wanted` on and the others off.
@@ -446,6 +468,39 @@ namespace osprim
     OSPRIM_API status<socket_option_result> socket_set_receive_extras(
         socket_handle s, datagram_extra wanted, datagram_extra& granted) noexcept;
 
+    /// @brief What a socket can do with segmentation (see socket_segmentation_support()).
+    struct socket_segmentation
+    {
+      /// @brief datagram_send::segment_size is accepted (it can still fail
+      /// for some routes: SEGMENTATION_UNAVAILABLE)
+      bool send;
+      /// @brief socket_set_receive_merging() is accepted
+      bool receive;
+    };
+
+    /// @brief Asks the OS which segmentation options the socket takes
+    /// (Linux 4.18+ for sending and 5.0+ for receiving; Windows 10 2004+
+    /// for sending, receiving where the OS has the option; never on
+    /// Apple). Being
+    /// accepted does not mean a network card does the work: the OS cuts
+    /// the packets itself when the card cannot.
+    /// @pre Open, DATAGRAM
+    OSPRIM_API status<socket_option_result> socket_segmentation_support(
+        socket_handle s, socket_segmentation& out) noexcept;
+
+    /// @brief Lets the OS merge consecutive packets from the same sender
+    /// into one received buffer (Linux UDP_GRO, Windows
+    /// UDP_RECV_MAX_COALESCED_SIZE): fewer records per packet, reported
+    /// through datagram_receive::segment_size. With merging on, give every
+    /// receive at least SOCKET_MERGED_MAX bytes: a merged buffer larger
+    /// than the capacity is truncated, and the packets beyond it are lost.
+    /// UNSUPPORTED on Apple and older systems. Whether merging happens
+    /// depends on the network card and the OS (Windows does not merge on
+    /// loopback).
+    /// @pre Open, DATAGRAM
+    OSPRIM_API status<socket_option_result> socket_set_receive_merging(
+        socket_handle s, bool on) noexcept;
+
     /// @brief Result of socket_send_datagrams(), about the record that
     /// stopped the batch.
     enum class datagram_send_result : uint8_t
@@ -457,6 +512,7 @@ namespace osprim
       DATAGRAM_SEND_UNREACHABLE, ///< No route to the destination's network or host
       DATAGRAM_SEND_ACCESS_DENIED, ///< Broadcast without socket_set_broadcast(); firewall rules
       DATAGRAM_SEND_NO_RESOURCES, ///< The OS ran out of buffers (Linux: the device queue is full)
+      DATAGRAM_SEND_SEGMENTATION_UNAVAILABLE, ///< `segment_size` set and this OS, route or card cannot cut it (nothing of the record sent)
       DATAGRAM_SEND_SYSTEM_ERROR, ///< Any other refusal (see native_code)
     };
 
@@ -469,7 +525,8 @@ namespace osprim
     /// `local` is set and of the other IP version than `to`, stops the
     /// batch with WRONG_FAMILY.
     /// @pre Open, DATAGRAM; each record has at most SOCKET_GATHER_MAX
-    /// buffers; `to.reserved` and `local.reserved` are 0; `ecn` <= 3
+    /// buffers; `to.reserved` and `local.reserved` are 0; `ecn` <= 3; a
+    /// segmented record holds at most SOCKET_SEGMENTS_MAX segments
     OSPRIM_API status<datagram_send_result> socket_send_datagrams(
         socket_handle s, const datagram_send* records, size_t count,
         size_t& sent) noexcept;

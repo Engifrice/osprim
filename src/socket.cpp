@@ -155,6 +155,25 @@ namespace osprim
       return detail::platform_socket_set_receive_extras(s, wanted, &granted);
     }
 
+    status<socket_option_result> socket_segmentation_support(
+        socket_handle s, socket_segmentation& out) noexcept
+    {
+      OSPRIM_ASSERT(
+          !is_stream(s),
+          "osprim::socket_segmentation_support: DATAGRAM sockets only");
+      out = socket_segmentation{false, false};
+      return detail::platform_socket_segmentation_support(s, &out);
+    }
+
+    status<socket_option_result> socket_set_receive_merging(
+        socket_handle s, bool on) noexcept
+    {
+      OSPRIM_ASSERT(
+          !is_stream(s),
+          "osprim::socket_set_receive_merging: DATAGRAM sockets only");
+      return detail::platform_socket_set_receive_merging(s, on);
+    }
+
     status<datagram_send_result> socket_send_datagrams(
         socket_handle s, const datagram_send* records, size_t count,
         size_t& sent) noexcept
@@ -177,6 +196,18 @@ namespace osprim
             "osprim::socket_send_datagrams: reserved must be 0");
         OSPRIM_ASSERT(
             records[i].ecn <= 3, "osprim::socket_send_datagrams: ecn above 3");
+        if (records[i].segment_size != 0)
+        {
+          uint64_t total = 0;
+          for (uint32_t b = 0; b < records[i].buffer_count; ++b)
+            total += records[i].buffers[b].size;
+          OSPRIM_ASSERT(
+              (total + records[i].segment_size - 1) / records[i].segment_size
+                  <= SOCKET_SEGMENTS_MAX,
+              "osprim::socket_send_datagrams: more than SOCKET_SEGMENTS_MAX "
+              "segments");
+          (void)total; // only read by OSPRIM_ASSERT, which may be compiled out
+        }
       }
       sent = 0;
       if (count == 0)

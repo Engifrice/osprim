@@ -24,6 +24,10 @@
  *   Sends set the source with IP_PKTINFO / IPV6_PKTINFO and the ECN bits
  *   with IP_TOS / IPV6_TCLASS control messages. Apple refuses IPv4-level
  *   options on IPv6 sockets: a dual-stack socket only uses the IPv6 ones.
+ * - segmentation (Linux, Android): UDP_SEGMENT control message per send;
+ *   UDP_GRO turns merged receive on, and the UDP_GRO control message
+ *   gives the segment size. EIO from a segmented send means this route or
+ *   device cannot segment (IPsec, no checksum offload). Apple has neither.
  *********************************************************************/
 #if !defined(_GNU_SOURCE) && !defined(__APPLE__)
   #define _GNU_SOURCE 1 // recvmmsg, sendmmsg
@@ -43,6 +47,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
+#include <netinet/udp.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -67,6 +72,15 @@
   #endif
   #ifndef IPV6_PMTUDISC_PROBE
     #define IPV6_PMTUDISC_PROBE 3
+  #endif
+  #ifndef SOL_UDP
+    #define SOL_UDP 17
+  #endif
+  #ifndef UDP_SEGMENT
+    #define UDP_SEGMENT 103
+  #endif
+  #ifndef UDP_GRO
+    #define UDP_GRO 104
   #endif
 #endif
 #if OSPRIM_OS_APPLE
@@ -169,14 +183,15 @@ namespace osprim
 #endif
 
       /// @brief Control data of one record (aligned for cmsghdr). Receive:
-      /// packet info (IPv6 is the largest), the traffic class and a
-      /// timestamp. Send: packet info and the traffic class.
+      /// packet info (IPv6 is the largest), the traffic class, a timestamp
+      /// and the segment size. Send: packet info, the traffic class and the
+      /// segment size.
       template<size_t N>
       struct control_room
       {
         alignas(cmsghdr) unsigned char bytes[N];
       };
-      using receive_control = control_room<128>;
+      using receive_control = control_room<160>;
       using send_control    = control_room<96>;
 
       /// @brief True if the IPv4-level options and control messages apply
@@ -202,12 +217,12 @@ namespace osprim
       }
 
       /// @brief The control data of one datagram to send (source address,
-      /// ECN). @return Its size, 0 if the record needs none
+      /// ECN, segment size). @return Its size, 0 if the record needs none
       size_t fill_send_control(
           const datagram_send& r, socket_family f, send_control* room) noexcept
       {
         const bool local = !detail::ip_is_unspecified(r.local.address);
-        if (!local && r.ecn == 0)
+        if (!local && r.ecn == 0 && r.segment_size == 0)
           return 0;
         ::memset(room->bytes, 0, sizeof(room->bytes));
         // IPv4 destinations use IPv4-level messages where the socket takes them
@@ -235,6 +250,13 @@ namespace osprim
             push_control(
                 room, &used, IPPROTO_IPV6, IPV6_TCLASS, &value, sizeof(value));
         }
+#if !OSPRIM_OS_APPLE
+        if (r.segment_size != 0)
+        {
+          const uint16_t value = r.segment_size;
+          push_control(room, &used, SOL_UDP, UDP_SEGMENT, &value, sizeof(value));
+        }
+#endif
         return used;
       }
 
@@ -336,6 +358,12 @@ namespace osprim
                 now, static_cast<int64_t>(t.tv_sec) * 1000000000 + t.tv_nsec);
             r->present |= datagram_extra::DATAGRAM_EXTRA_TIMESTAMP;
           }
+          else if (c->cmsg_level == SOL_UDP && c->cmsg_type == UDP_GRO)
+          {
+            int value = 0;
+            ::memcpy(&value, data, sizeof(value));
+            r->segment_size = static_cast<uint16_t>(value);
+          }
 #endif
         }
       }
@@ -404,14 +432,20 @@ namespace osprim
         r->local           = ip_endpoint{};
         r->interface_index = 0;
         r->received_at     = awake_instant{0};
+        r->segment_size    = 0;
         if (!detail::endpoint_from_native(address, &r->from))
           r->from = ip_endpoint{};
         read_control(m, now, r);
       }
 
-      status<datagram_send_result> send_error(int e) noexcept
+      /// @param segmented The record had a segment size
+      status<datagram_send_result> send_error(int e, bool segmented) noexcept
       {
         using R = datagram_send_result;
+        if (segmented && e == EIO) // this route or device cannot segment
+          return fail(R::DATAGRAM_SEND_SEGMENTATION_UNAVAILABLE, e);
+        if (segmented && e == EINVAL) // a segment above the path MTU, or too many
+          return fail(R::DATAGRAM_SEND_TOO_LARGE, e);
         switch (e)
         {
         case EAGAIN:
@@ -724,6 +758,37 @@ namespace osprim
         return {};
       }
 
+      status<socket_option_result> platform_socket_segmentation_support(
+          socket_handle s, socket_segmentation* out) noexcept
+      {
+#if OSPRIM_OS_APPLE
+        (void)s;
+        (void)out;
+#else
+        int value    = 0;
+        out->send    = get_int(s.native, SOL_UDP, UDP_SEGMENT, &value);
+        out->receive = get_int(s.native, SOL_UDP, UDP_GRO, &value);
+#endif
+        return {};
+      }
+
+      status<socket_option_result> platform_socket_set_receive_merging(
+          socket_handle s, bool on) noexcept
+      {
+#if OSPRIM_OS_APPLE
+        (void)s;
+        (void)on;
+        return fail(socket_option_result::SOCKET_OPTION_UNSUPPORTED);
+#else
+        if (set_int(s.native, SOL_UDP, UDP_GRO, on ? 1 : 0))
+          return {};
+        const int e = errno;
+        if (e == ENOPROTOOPT) // before Linux 5.0
+          return fail(socket_option_result::SOCKET_OPTION_UNSUPPORTED, e);
+        return fail(socket_option_result::SOCKET_OPTION_SYSTEM_ERROR, e);
+#endif
+      }
+
       status<datagram_send_result> platform_socket_send_datagrams(
           socket_handle s, const datagram_send* records, size_t count,
           size_t* sent) noexcept
@@ -743,7 +808,8 @@ namespace osprim
           while (done + n < count && n < SOCKET_BATCH_CHUNK)
           {
             const datagram_send& r = records[done + n];
-            if (!datagram_fits_family(r, s.family) || used + pieces_of(r) > IOV_POOL)
+            if (!datagram_fits_family(r, s.family) || used + pieces_of(r) > IOV_POOL
+                || (OSPRIM_OS_APPLE && r.segment_size != 0))
               break;
             fill_send(
                 header_of(msgs[n]), r, s.family, &addresses[n], pieces + used,
@@ -751,10 +817,13 @@ namespace osprim
             used += pieces_of(r);
             ++n;
           }
-          if (n == 0) // the next record is a misfit (a record always fits the pool)
+          if (n == 0) // the next record is refused (a record always fits the pool)
           {
             *sent = done;
-            return fail(datagram_send_result::DATAGRAM_SEND_WRONG_FAMILY);
+            if (!datagram_fits_family(records[done], s.family))
+              return fail(datagram_send_result::DATAGRAM_SEND_WRONG_FAMILY);
+            return fail(
+                datagram_send_result::DATAGRAM_SEND_SEGMENTATION_UNAVAILABLE);
           }
 
           size_t k = 0;
@@ -772,7 +841,7 @@ namespace osprim
               if (e == EINTR)
                 continue;
               *sent = done + k;
-              return send_error(e);
+              return send_error(e, records[done + k].segment_size != 0);
             }
 #if OSPRIM_OS_APPLE
             k += 1;

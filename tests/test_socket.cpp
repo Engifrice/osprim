@@ -1030,3 +1030,186 @@ TEST_CASE("datagram extras: dual-stack and IPv6 sockets")
   socket_close(tx.h, false);
   socket_close(rx.h, false);
 }
+
+/*****************************/
+/* SEGMENTATION AND MERGING  */
+/*****************************/
+
+namespace
+{
+  /// @brief Sends `size` bytes (byte i holds i % 251) as one record cut
+  /// into `segment` byte packets.
+  status<datagram_send_result> send_segmented(
+      const bound_udp& tx, const bound_udp& rx, std::vector<char>& payload,
+      uint32_t size, uint16_t segment)
+  {
+    payload.resize(size);
+    for (uint32_t i = 0; i < size; ++i)
+      payload[i] = static_cast<char>(i % 251);
+    const socket_buffer piece = {payload.data(), size};
+    datagram_send record      = one_piece(rx.ep, piece);
+    record.segment_size       = segment;
+    size_t sent               = 99;
+    const auto r              = socket_send_datagrams(tx.h, &record, 1, sent);
+    CHECK(sent == (r.ok() ? 1u : 0u));
+    return r;
+  }
+
+  /// @brief Receives until `bytes` bytes arrived in at most `max` datagrams,
+  /// or two seconds passed. @return The number of datagrams received
+  size_t receive_bytes(
+      socket_handle s, std::vector<std::vector<char>>& buffers,
+      std::vector<datagram_receive>& records, size_t max, uint32_t bytes)
+  {
+    buffers.assign(max, std::vector<char>(SOCKET_MERGED_MAX));
+    records.assign(max, datagram_receive{});
+    for (size_t i = 0; i < max; ++i)
+      records[i] = {buffers[i].data(), SOCKET_MERGED_MAX, 0, {}, false};
+    using clock    = std::chrono::steady_clock;
+    const auto end = clock::now() + std::chrono::seconds(2);
+    size_t got     = 0;
+    uint32_t total = 0;
+    while (got < max && total < bytes && clock::now() < end)
+    {
+      size_t n     = 0;
+      const auto r = socket_receive_datagrams(s, records.data() + got, max - got, n);
+      REQUIRE(r.ok());
+      for (size_t i = got; i < got + n; ++i)
+        total += records[i].size;
+      got += n;
+      if (n == 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return got;
+  }
+
+  /// @brief True if the received datagrams, in order, hold the payload.
+  bool same_bytes(
+      const std::vector<datagram_receive>& records, size_t count,
+      const std::vector<char>& payload)
+  {
+    std::string joined;
+    for (size_t i = 0; i < count; ++i)
+      joined.append(static_cast<const char*>(records[i].buffer), records[i].size);
+    return joined == std::string(payload.begin(), payload.end());
+  }
+} // namespace
+
+TEST_CASE("datagram segmentation: support query")
+{
+  session s;
+  const bound_udp u = udp_bind(V4, ipv4(127, 0, 0, 1));
+  socket_segmentation support{true, true};
+  REQUIRE(socket_segmentation_support(u.h, support).ok());
+#if OSPRIM_OS_APPLE
+  CHECK_FALSE(support.send);
+  CHECK_FALSE(support.receive);
+#elif OSPRIM_OS_LINUX
+  CHECK(support.send);
+  CHECK(support.receive);
+#else
+  note(
+      "segmentation support: send %d, receive %d", support.send ? 1 : 0,
+      support.receive ? 1 : 0);
+#endif
+  socket_close(u.h, false);
+}
+
+TEST_CASE("datagram segmentation: one record becomes several packets")
+{
+  session s;
+  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_udp tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  socket_segmentation support{};
+  REQUIRE(socket_segmentation_support(tx.h, support).ok());
+
+  std::vector<char> payload;
+  const auto r = send_segmented(tx, rx, payload, 2500, 1000);
+#if OSPRIM_OS_APPLE
+  CHECK(r.result == datagram_send_result::DATAGRAM_SEND_SEGMENTATION_UNAVAILABLE);
+#else
+  if (!support.send || !r.ok())
+  {
+    note(
+        "segmented send: support %d, result %d, native code %d",
+        support.send ? 1 : 0, static_cast<int>(r.result),
+        static_cast<int>(r.native_code));
+    CHECK(
+        (r.ok()
+         || r.result
+                == datagram_send_result::DATAGRAM_SEND_SEGMENTATION_UNAVAILABLE));
+  }
+  if (r.ok())
+  {
+    // Merging is off: the packets arrive one by one, the last one shorter
+    std::vector<std::vector<char>> buffers;
+    std::vector<datagram_receive> records;
+    REQUIRE(receive_bytes(rx.h, buffers, records, 3, 2500) == 3);
+    CHECK(records[0].size == 1000);
+    CHECK(records[1].size == 1000);
+    CHECK(records[2].size == 500);
+    for (size_t i = 0; i < 3; ++i)
+    {
+      CAPTURE(i);
+      CHECK(records[i].segment_size == 0);
+      CHECK(records[i].from == tx.ep);
+    }
+    CHECK(same_bytes(records, 3, payload));
+  }
+#endif
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+}
+
+TEST_CASE("datagram segmentation: merged receive")
+{
+  session s;
+  const bound_udp rx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const bound_udp tx = udp_bind(V4, ipv4(127, 0, 0, 1));
+  const auto m       = socket_set_receive_merging(rx.h, true);
+#if OSPRIM_OS_APPLE
+  CHECK(m.result == socket_option_result::SOCKET_OPTION_UNSUPPORTED);
+#else
+  #if OSPRIM_OS_LINUX
+  REQUIRE(m.ok());
+  #else
+  if (!m.ok())
+  {
+    note(
+        "merging refused: result %d, native code %d", static_cast<int>(m.result),
+        static_cast<int>(m.native_code));
+    CHECK(m.result == socket_option_result::SOCKET_OPTION_UNSUPPORTED);
+  }
+  #endif
+  std::vector<char> payload;
+  const auto r = send_segmented(tx, rx, payload, 2500, 1000);
+  if (r.ok())
+  {
+    std::vector<std::vector<char>> buffers;
+    std::vector<datagram_receive> records;
+    const size_t got = receive_bytes(rx.h, buffers, records, 3, 2500);
+    REQUIRE(got >= 1);
+    CHECK(same_bytes(records, got, payload));
+  #if OSPRIM_OS_LINUX
+    // Loopback hands the segmented packet to the merging socket whole
+    REQUIRE(got == 1);
+    CHECK(records[0].size == 2500);
+    CHECK(records[0].segment_size == 1000);
+    CHECK_FALSE(records[0].truncated);
+  #else
+    note(
+        "merged receive: %zu datagrams, first size %u, segment size %u", got,
+        static_cast<unsigned>(records[0].size),
+        static_cast<unsigned>(records[0].segment_size));
+  #endif
+  }
+  else
+    note(
+        "segmented send for merging: result %d, native code %d",
+        static_cast<int>(r.result), static_cast<int>(r.native_code));
+  if (m.ok())
+    CHECK(socket_set_receive_merging(rx.h, false).ok());
+#endif
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+}
