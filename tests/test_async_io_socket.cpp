@@ -639,6 +639,7 @@ TEST_CASE("async_io sockets: precondition checks (user config)")
   (void)collect(q, 2);
 
   // A readable wait counts as the socket's stream receive
+  attach(q, server);
   async_io_readable_op r1{};
   r1.header.kind          = async_io_op_kind::ASYNC_IO_OP_READABLE;
   r1.socket               = server;
