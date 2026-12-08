@@ -77,6 +77,7 @@ add_executable(osprim_tests
   main.cpp
   support.hpp
   files.hpp
+  net_certificates.hpp
   user_config.hpp
   test_async_io.cpp
   test_async_io_pool.cpp

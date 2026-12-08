@@ -20,6 +20,8 @@
  *   too. Android: no OS source (apps may not bind netlink sockets since
  *   Android 11): the engine reports changes from Java. Apple watches are
  *   in net_apple.cpp.
+ * - certificates (Linux, Android): no OS verifier, UNSUPPORTED (Apple's
+ *   is in net_apple.cpp).
  *********************************************************************/
 #include "internal.hpp"
 
@@ -316,6 +318,17 @@ namespace osprim
         ::freeaddrinfo(result);
         return {};
       }
+
+#if OSPRIM_OS_LINUX || OSPRIM_OS_ANDROID
+      // No OS verifier: only one given to initialize() answers
+      status<net_certificate_result> platform_net_certificate_verify(
+          const net_certificate_verify_desc&, size_t) noexcept
+      {
+        return {
+            net_certificate_result::NET_CERTIFICATE_UNSUPPORTED,
+            native_error_kind::NATIVE_ERROR_NONE, 0};
+      }
+#endif
 
 #if OSPRIM_OS_LINUX
       status<net_watch_result> platform_net_watch_begin(

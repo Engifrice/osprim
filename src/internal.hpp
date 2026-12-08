@@ -56,6 +56,9 @@ namespace osprim
       /// @brief True between initialize() and deinitialize().
       bool is_initialized() noexcept;
 
+      /// @brief The certificate verifier given to initialize() (null: none).
+      certificate_verify_fn certificate_verifier(void** user) noexcept;
+
       /// @brief Allocates through the hooks given to initialize().
       /// @return null on failure
       void* allocate(size_t size, size_t align) noexcept;
@@ -1280,6 +1283,9 @@ namespace osprim
       status<net_resolve_result> platform_net_resolve(
           const char* name, size_t name_size, ip_endpoint* results, size_t capacity,
           size_t& count) noexcept;
+      /// @param name_size Bytes of desc.server_name without a final '.'
+      status<net_certificate_result> platform_net_certificate_verify(
+          const net_certificate_verify_desc& desc, size_t name_size) noexcept;
 
       /*****************************/
       /* READINESS QUEUES          */

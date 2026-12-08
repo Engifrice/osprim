@@ -4,11 +4,13 @@
  * with its address, consistent ranges, sizes too small), name cutting and
  * link-local scopes, watches counting reported changes and stopping at
  * their end, the watch limit, and name resolution of localhost, literals
- * and a name that cannot exist.
+ * and a name that cannot exist; certificate verification by the OS
+ * (Windows, Apple) and by a verifier given to initialize().
  *********************************************************************/
 #include "support.hpp"
 
 #include "internal.hpp"
+#include "net_certificates.hpp"
 
 #include <osprim/net.hpp>
 
@@ -350,6 +352,137 @@ TEST_CASE("net: resolve")
   CHECK(count == 0);
 }
 
+/*****************************/
+/* CERTIFICATES              */
+/*****************************/
+
+namespace
+{
+  using CR = net_certificate_result;
+
+  const net_certificate CHAIN[] = {
+      {CERTIFICATE_SERVER, sizeof(CERTIFICATE_SERVER)},
+      {CERTIFICATE_INTERMEDIATE, sizeof(CERTIFICATE_INTERMEDIATE)},
+  };
+
+  net_certificate_verify_desc chain_desc(
+      const char* name, long long at_seconds, bool offline = true, size_t count = 2)
+  {
+    net_certificate_verify_desc d{};
+    d.chain       = CHAIN;
+    d.count       = count;
+    d.server_name = name;
+    d.at          = wall_instant{at_seconds * 1000000000LL};
+    d.offline     = offline;
+    return d;
+  }
+
+  status<net_certificate_result> verify_noted(const net_certificate_verify_desc& d)
+  {
+    const auto r = net_certificate_verify(d);
+    note(
+        "verify '%s' at %lld s, %zu certificates%s: result %d, native kind %d code "
+        "%d "
+        "(0x%08x)",
+        d.server_name, static_cast<long long>(d.at.ns / 1000000000LL), d.count,
+        d.offline ? ", offline" : "", static_cast<int>(r.result),
+        static_cast<int>(r.native_kind), r.native_code,
+        static_cast<unsigned>(r.native_code));
+    return r;
+  }
+
+  /// @brief What the fake verifier saw.
+  struct verifier_log
+  {
+    int calls                    = 0;
+    const net_certificate* chain = nullptr;
+    size_t count                 = 0;
+    const char* server_name      = nullptr;
+    bool offline                 = false;
+  };
+
+  status<net_certificate_result> fake_verifier(
+      void* user, const net_certificate_verify_desc& d) noexcept
+  {
+    auto* log = static_cast<verifier_log*>(user);
+    log->calls += 1;
+    log->chain       = d.chain;
+    log->count       = d.count;
+    log->server_name = d.server_name;
+    log->offline     = d.offline;
+    return {CR::NET_CERTIFICATE_REVOKED, native_error_kind::NATIVE_ERROR_NONE, 0};
+  }
+} // namespace
+
+TEST_CASE("net: a certificate verifier given to initialize replaces the OS's")
+{
+  verifier_log log;
+  init_desc desc;
+  desc.certificate_verifier      = &fake_verifier;
+  desc.certificate_verifier_user = &log;
+  session s(desc);
+  // The name is passed as given, final '.' included
+  const net_certificate_verify_desc d =
+      chain_desc("one.one.one.one.", CERTIFICATE_VALID_AT);
+  const auto r = net_certificate_verify(d);
+  CHECK(r.result == CR::NET_CERTIFICATE_REVOKED);
+  CHECK(log.calls == 1);
+  CHECK(log.chain == CHAIN);
+  CHECK(log.count == 2);
+  CHECK(log.server_name == d.server_name);
+  CHECK(log.offline);
+}
+
+TEST_CASE("net: certificates verified by the OS")
+{
+  session s;
+#if OSPRIM_OS_WINDOWS || OSPRIM_OS_APPLE
+  // Online first: the OS may download the root it trusts but lacks
+  // (Windows installs roots on demand); later checks are offline
+  CHECK(
+      verify_noted(chain_desc("one.one.one.one", CERTIFICATE_VALID_AT, false)).ok());
+  CHECK(verify_noted(chain_desc("one.one.one.one", CERTIFICATE_VALID_AT)).ok());
+  // A wildcard name, a final '.', IP addresses
+  CHECK(verify_noted(chain_desc("x.cloudflare-dns.com", CERTIFICATE_VALID_AT)).ok());
+  CHECK(verify_noted(chain_desc("one.one.one.one.", CERTIFICATE_VALID_AT)).ok());
+  CHECK(verify_noted(chain_desc("1.1.1.1", CERTIFICATE_VALID_AT)).ok());
+  CHECK(verify_noted(chain_desc("2606:4700:4700::1111", CERTIFICATE_VALID_AT)).ok());
+
+  CHECK(
+      verify_noted(chain_desc("example.com", CERTIFICATE_VALID_AT)).result
+      == CR::NET_CERTIFICATE_NAME_MISMATCH);
+  CHECK(
+      verify_noted(chain_desc("8.8.8.8", CERTIFICATE_VALID_AT)).result
+      == CR::NET_CERTIFICATE_NAME_MISMATCH);
+  CHECK(
+      verify_noted(chain_desc("one.one.one.one", CERTIFICATE_EXPIRED_AT)).result
+      == CR::NET_CERTIFICATE_EXPIRED);
+  CHECK(
+      verify_noted(chain_desc("one.one.one.one", CERTIFICATE_NOT_YET_VALID_AT))
+          .result
+      == CR::NET_CERTIFICATE_EXPIRED);
+  // Without its intermediate, and no network to fetch it
+  CHECK(
+      verify_noted(chain_desc("one.one.one.one", CERTIFICATE_VALID_AT, true, 1))
+          .result
+      == CR::NET_CERTIFICATE_UNTRUSTED);
+
+  // Not a certificate
+  static const unsigned char garbage[] = {0x30, 0x03, 0x01, 0x02, 0x03};
+  const net_certificate bad_chain[]    = {{garbage, sizeof(garbage)}, CHAIN[1]};
+  net_certificate_verify_desc bad =
+      chain_desc("one.one.one.one", CERTIFICATE_VALID_AT);
+  bad.chain = bad_chain;
+  CHECK(verify_noted(bad).result == CR::NET_CERTIFICATE_BAD_ENCODING);
+#else
+  // No OS verifier
+  CHECK(
+      net_certificate_verify(chain_desc("one.one.one.one", CERTIFICATE_VALID_AT))
+          .result
+      == CR::NET_CERTIFICATE_UNSUPPORTED);
+#endif
+}
+
 #if defined(OSPRIM_TEST_USER_CONFIG)
 TEST_CASE("net: precondition checks (user config)")
 {
@@ -366,6 +499,12 @@ TEST_CASE("net: precondition checks (user config)")
   long_name[NET_NAME_MAX + 1] = '\0';
   before                      = osprim_test_assert_failures.load();
   (void)net_resolve(long_name, results, 4, count);
+  CHECK(osprim_test_assert_failures.load() == before + 1);
+
+  // A certificate check without a name
+  net_certificate_verify_desc unnamed = chain_desc("", CERTIFICATE_VALID_AT);
+  before                              = osprim_test_assert_failures.load();
+  (void)net_certificate_verify(unnamed);
   CHECK(osprim_test_assert_failures.load() == before + 1);
 
   if constexpr (!NET_INTERFACES_WATCH_HAS_SOCKET)

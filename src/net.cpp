@@ -228,5 +228,40 @@ namespace osprim
       count = 0;
       return detail::platform_net_resolve(name, size, results, capacity, count);
     }
+
+    /*****************************/
+    /* CERTIFICATES              */
+    /*****************************/
+
+    status<net_certificate_result> net_certificate_verify(
+        const net_certificate_verify_desc& desc) noexcept
+    {
+      OSPRIM_ASSERT(
+          desc.chain != nullptr && desc.count >= 1,
+          "osprim::net_certificate_verify: no certificate");
+      for (size_t i = 0; i < desc.count; ++i)
+        OSPRIM_ASSERT(
+            desc.chain[i].der != nullptr && desc.chain[i].size > 0,
+            "osprim::net_certificate_verify: empty certificate");
+      OSPRIM_ASSERT(
+          desc.ocsp_response.der != nullptr || desc.ocsp_response.size == 0,
+          "osprim::net_certificate_verify: null OCSP response with a size");
+      OSPRIM_ASSERT(
+          desc.server_name != nullptr, "osprim::net_certificate_verify: null name");
+      size_t size = ::strnlen(desc.server_name, NET_NAME_MAX + 1);
+      OSPRIM_ASSERT(
+          size >= 1 && size <= NET_NAME_MAX,
+          "osprim::net_certificate_verify: the name must have 1 to NET_NAME_MAX "
+          "bytes");
+
+      void* user                       = nullptr;
+      const certificate_verify_fn hook = detail::certificate_verifier(&user);
+      if (hook != nullptr)
+        return hook(user, desc);
+      // "example.com." names the same host; certificates never end in '.'
+      if (size > 1 && desc.server_name[size - 1] == '.')
+        --size;
+      return detail::platform_net_certificate_verify(desc, size);
+    }
   } // namespace v0_1
 } // namespace osprim

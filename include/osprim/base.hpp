@@ -77,6 +77,8 @@ namespace osprim
       NATIVE_ERROR_NT_STATUS,   ///< NTSTATUS
       NATIVE_ERROR_MACH_KERN,   ///< Mach kern_return_t
       NATIVE_ERROR_GETADDRINFO, ///< An EAI_* value of getaddrinfo() (POSIX)
+      NATIVE_ERROR_HRESULT,     ///< A Windows HRESULT (certificate errors: CERT_E_*)
+      NATIVE_ERROR_OSSTATUS,    ///< An Apple OSStatus (Security errors: errSec*)
     };
 
     /// @brief Outcome of a fallible operation, returned by value.
@@ -132,6 +134,17 @@ namespace osprim
     /// @brief Receives diagnostics. Must not call back into osprim.
     using diagnostic_fn = void (*)(void* user, const diagnostic& d) noexcept;
 
+    // Defined in net.hpp
+    struct net_certificate_verify_desc;
+    enum class net_certificate_result : uint8_t;
+
+    /// @brief Verifies a server's certificates in place of the OS (see
+    /// net_certificate_verify(), whose arguments, preconditions and results
+    /// it shares). Runs on the caller's thread, blocks, and must be
+    /// thread-safe (Android: attaching the thread to Java is its job).
+    using certificate_verify_fn = status<net_certificate_result> (*)(
+        void* user, const net_certificate_verify_desc& desc) noexcept;
+
     /*****************************/
     /* INITIALIZATION            */
     /*****************************/
@@ -164,6 +177,11 @@ namespace osprim
       /// Copied: they need not outlive initialize(). See known_dir.hpp.
       const known_dir_override* known_dir_overrides = nullptr;
       size_t known_dir_override_count               = 0;
+      /// @brief Replaces the OS certificate verifier on every platform
+      /// (null: the OS's; Android and Linux have none). For Android's Java
+      /// verifier, the TLS library's on Linux, and fake verifiers in tests.
+      certificate_verify_fn certificate_verifier = nullptr;
+      void* certificate_verifier_user            = nullptr;
     };
 
     /// @brief Result of initialize().

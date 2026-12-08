@@ -128,13 +128,14 @@ endif()
 if(WIN32)
   # synchronization: WaitOnAddress, WakeByAddress*. winmm: timeBeginPeriod.
   # ws2_32: Winsock. iphlpapi: network interfaces and their notifications.
-  target_link_libraries(osprim PUBLIC synchronization winmm ws2_32 iphlpapi)
+  # crypt32: certificate verification.
+  target_link_libraries(osprim PUBLIC synchronization winmm ws2_32 iphlpapi crypt32)
 elseif(APPLE)
   # Foundation and the Objective-C runtime: NSProcessInfo activities and
   # thermal state. CoreFoundation: the main bundle's resources, backup
-  # exclusion. Network: network change watches. Blocks: the thermal
-  # notification and network path handlers.
-  target_link_libraries(osprim PUBLIC "-framework Foundation" "-framework CoreFoundation" "-framework Network" objc)
+  # exclusion. Network: network change watches. Security: certificate
+  # verification. Blocks: the thermal notification and network path handlers.
+  target_link_libraries(osprim PUBLIC "-framework Foundation" "-framework CoreFoundation" "-framework Network" "-framework Security" objc)
   target_compile_options(osprim PRIVATE -fblocks)
 else()
   # dlopen: dynamic libraries; on Android also libandroid.so (performance

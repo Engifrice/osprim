@@ -13,6 +13,8 @@
  * | Linux: let the watch read its socket          | net_interfaces_watch_process()       |
  * | Android, tests: tell watches of a change      | net_interfaces_report_change()       |
  * | Resolve a host name to addresses (blocking)   | net_resolve()                        |
+ * | Ask the OS whether to trust a TLS server's    | net_certificate_verify()             |
+ * | certificates (blocking)                       |                                      |
  *
  * Watches:
  *
@@ -38,6 +40,7 @@
 #define OSPRIM_NET_HPP
 
 #include <osprim/base.hpp>
+#include <osprim/clock.hpp>
 #include <osprim/platform.hpp>
 #include <osprim/socket.hpp>
 #include <osprim/wait.hpp>
@@ -106,7 +109,8 @@ namespace osprim
       /// addresses, the interface of the multicast calls
       uint32_t index;
       /// @brief The largest IP packet it carries, in bytes (Windows: the
-      /// smallest MTU of its IP families); 0 if the OS did not tell
+      /// smallest MTU of its IP families); 0 if the OS did not tell or
+      /// set no limit (Windows loopback)
       uint32_t mtu;
       net_interface_flag flags;
       /// @brief Its addresses: `address_count` entries of the address array
@@ -251,6 +255,81 @@ namespace osprim
     OSPRIM_API status<net_resolve_result> net_resolve(
         const char* name, ip_endpoint* results, size_t capacity,
         size_t& count) noexcept;
+
+    /*****************************/
+    /* CERTIFICATES              */
+    /*****************************/
+
+    /// @brief One DER-encoded X.509 certificate.
+    struct net_certificate
+    {
+      const void* der;
+      size_t size;
+    };
+
+    /// @brief What net_certificate_verify() checks.
+    struct net_certificate_verify_desc
+    {
+      /// @brief The certificates the server sent, its own first, then the
+      /// intermediates (any order; extra ones are ignored)
+      const net_certificate* chain;
+      size_t count;
+      /// @brief The name dialed: a host name ("api.example.com", a final
+      /// '.' is ignored) or an IP literal ("203.0.113.7", "2001:db8::1"),
+      /// matched against the certificate's names or IP addresses
+      const char* server_name;
+      /// @brief The OCSP response the server stapled ({nullptr, 0}: none).
+      /// Lets the OS settle revocation without asking the network
+      net_certificate ocsp_response;
+      /// @brief The time to verify at; 0 (ns): now. For tests with fixed
+      /// certificates
+      wall_instant at;
+      /// @brief No network request at all: revocation only from the stapled
+      /// response or the OS cache, missing intermediates not fetched (the
+      /// call never waits on the network; a server that left an
+      /// intermediate out is then UNTRUSTED)
+      bool offline;
+    };
+
+    /// @brief Result of net_certificate_verify().
+    enum class net_certificate_result : uint8_t
+    {
+      NET_CERTIFICATE_OK,
+      NET_CERTIFICATE_UNTRUSTED, ///< No path to a trusted root (unknown issuer, self-signed, missing intermediate)
+      NET_CERTIFICATE_EXPIRED, ///< Expired, or not yet valid, at `at` (often a wrong clock)
+      NET_CERTIFICATE_NAME_MISMATCH, ///< Not issued for server_name
+      NET_CERTIFICATE_REVOKED,
+      NET_CERTIFICATE_WRONG_USAGE,  ///< Not allowed for TLS servers
+      NET_CERTIFICATE_BAD_ENCODING, ///< A certificate is not DER-encoded X.509
+      NET_CERTIFICATE_UNSUPPORTED, ///< No OS verifier and none given to initialize() (Android, Linux)
+      NET_CERTIFICATE_SYSTEM_ERROR, ///< Any other refusal (see native_code)
+    };
+
+    /// @brief Asks whether a TLS server's certificates can be trusted for
+    /// `server_name`, as the OS decides for its own programs: its root
+    /// store, enterprise and user trust settings. Blocks (with network
+    /// requests unless `offline`: run it on a thread of its own). Only
+    /// servers are verified; a game's own certificate authority and pinning
+    /// are for the TLS library.
+    ///
+    /// The verifier given to initialize() replaces the OS's, on every
+    /// platform. Otherwise:
+    /// - Windows: CertGetCertificateChain (the chain's certificates in a
+    ///   memory store, server authentication usage) and
+    ///   CertVerifyCertificateChainPolicy (SSL policy, server name). Native
+    ///   codes: HRESULT (CERT_E_*).
+    /// - Apple: SecTrustEvaluateWithError with an SSL policy for the name.
+    ///   Native codes: OSStatus (errSec*).
+    /// - Android, Linux: UNSUPPORTED.
+    ///
+    /// Revocation: only the server's own certificate, and an unknown status
+    /// is accepted (as browsers do). Windows: network requests time out
+    /// after 10 s in total. Apple: the OS's own revocation policy.
+    /// @pre `chain` holds `count` >= 1 certificates, each with `der` not
+    /// null and `size` > 0; `server_name` not null, UTF-8, 1 to
+    /// NET_NAME_MAX bytes; `ocsp_response.der` not null if its size > 0
+    OSPRIM_API status<net_certificate_result> net_certificate_verify(
+        const net_certificate_verify_desc& desc) noexcept;
   } // namespace v0_1
 } // namespace osprim
 

@@ -29,6 +29,8 @@ namespace osprim
         diagnostic_fn on_diagnostic;
         void* diagnostic_user;
         allocator alloc;
+        certificate_verify_fn certificate_verifier;
+        void* certificate_verifier_user;
         bool initialized;
         bool tracking;
       };
@@ -194,6 +196,12 @@ namespace osprim
       bool is_initialized() noexcept
       {
         return g_lib.initialized;
+      }
+
+      certificate_verify_fn certificate_verifier(void** user) noexcept
+      {
+        *user = g_lib.certificate_verifier_user;
+        return g_lib.certificate_verifier;
       }
 
       uint64_t next_handle_id() noexcept
@@ -364,9 +372,11 @@ namespace osprim
       if (!dirs.ok())
         return dirs;
 
-      g_lib.on_diagnostic   = desc.on_diagnostic;
-      g_lib.diagnostic_user = desc.diagnostic_user;
-      g_lib.alloc           = desc.alloc;
+      g_lib.on_diagnostic             = desc.on_diagnostic;
+      g_lib.diagnostic_user           = desc.diagnostic_user;
+      g_lib.alloc                     = desc.alloc;
+      g_lib.certificate_verifier      = desc.certificate_verifier;
+      g_lib.certificate_verifier_user = desc.certificate_verifier_user;
       if (g_lib.alloc.alloc_fn == nullptr || g_lib.alloc.free_fn == nullptr)
         g_lib.alloc = allocator{nullptr, &default_alloc, &default_free};
 
