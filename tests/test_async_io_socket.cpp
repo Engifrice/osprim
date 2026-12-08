@@ -3,8 +3,8 @@
  * @brief  Socket operations on the completion queue: datagrams (pieces,
  * extras, truncation), WRONG_FAMILY without a system call, TCP connect
  * (unbound client: Windows binds it), accept, stream send and receive
- * (ring buffer pieces, end of stream), refused connects, connected UDP,
- * cancellation, and the tracking checks. Loopback IPv4 only.
+ * (ring buffer pieces, end of stream), readable waits, refused connects,
+ * connected UDP, cancellation, and the tracking checks. Loopback IPv4 only.
  *
  * Where the platform has no backend (Android, Apple) or Linux refuses
  * io_uring, the tests return early (test_async_io.cpp checks why).
@@ -153,6 +153,47 @@ namespace
     return done[0];
   }
 
+  /// @brief A connected TCP pair on loopback, both ends attached to `q`.
+  struct tcp_pair
+  {
+    socket_handle listener{};
+    socket_handle client{};
+    socket_handle server{};
+  };
+
+  tcp_pair connect_pair(async_io_queue& q)
+  {
+    tcp_pair p;
+    const bound l = bind_loopback(STREAM);
+    REQUIRE(socket_listen(l.h, 4).ok());
+    p.listener = l.h;
+    p.client   = open_unbound(STREAM);
+    attach(q, p.listener);
+    attach(q, p.client);
+    async_io_accept_op a{};
+    a.header.kind = async_io_op_kind::ASYNC_IO_OP_ACCEPT;
+    a.listener    = p.listener;
+    async_io_connect_op c{};
+    c.header.kind = async_io_op_kind::ASYNC_IO_OP_CONNECT;
+    c.socket      = p.client;
+    c.peer        = l.ep;
+    submit(q, {&a.header, &c.header});
+    const std::vector<async_io_completion> done = collect(q, 2);
+    const async_io_completion& accepted         = completion_of(done, a.header);
+    REQUIRE(accepted.result.ok());
+    REQUIRE(completion_of(done, c.header).result.ok());
+    p.server = socket_handle{accepted.accepted, l.h.kind, l.h.family};
+    attach(q, p.server);
+    return p;
+  }
+
+  void close_pair(tcp_pair& p)
+  {
+    socket_close(p.server, false);
+    socket_close(p.client, false);
+    socket_close(p.listener, false);
+  }
+
   /// @brief A port nothing listens on: bound once, then closed.
   uint16_t closed_port(socket_kind kind)
   {
@@ -226,7 +267,7 @@ TEST_CASE("async_io sockets: datagrams")
   d.datagram.buffers      = &whole;
   d.datagram.buffer_count = 1;
   submit(q, {&r.header, &d.header});
-  done = collect(q, 2);
+  done                           = collect(q, 2);
   const async_io_completion& cut = completion_of(done, r.header);
   REQUIRE(cut.result.ok());
   CHECK(r.datagram.truncated);
@@ -245,13 +286,13 @@ TEST_CASE("async_io sockets: wrong family completes without a system call")
   async_io_queue q{};
   if (!create_queue(q))
     return;
-  const bound u                = bind_loopback(DATAGRAM);
-  const socket_handle t        = open_unbound(STREAM);
+  const bound u         = bind_loopback(DATAGRAM);
+  const socket_handle t = open_unbound(STREAM);
   attach(q, u.h);
   attach(q, t);
   ip_endpoint v6{};
-  v6.address[15] = 1; // ::1, not IPv4
-  v6.port        = 9;
+  v6.address[15]  = 1; // ::1, not IPv4
+  v6.port         = 9;
   const char byte = 'x';
   const socket_buffer piece{&byte, 1};
   async_io_datagram_send_op d{};
@@ -324,8 +365,8 @@ TEST_CASE("async_io sockets: TCP connect, accept, streams")
   const char head[] = "stream ";
   const char tail[] = "bytes";
   async_io_stream_send_op w{};
-  w.header.kind = async_io_op_kind::ASYNC_IO_OP_SEND_STREAM;
-  w.socket      = client;
+  w.header.kind              = async_io_op_kind::ASYNC_IO_OP_SEND_STREAM;
+  w.socket                   = client;
   const socket_buffer out[2] = {{head, 7}, {tail, 5}};
   w.buffers                  = out;
   w.count                    = 2;
@@ -334,9 +375,9 @@ TEST_CASE("async_io sockets: TCP connect, accept, streams")
   REQUIRE(done[0].result.ok());
   CHECK(done[0].transferred == 12);
 
-  char ring[8]       = {};
-  char received[16]  = {};
-  size_t total       = 0;
+  char ring[8]      = {};
+  char received[16] = {};
+  size_t total      = 0;
   async_io_stream_receive_op rd{};
   rd.header.kind = async_io_op_kind::ASYNC_IO_OP_RECEIVE_STREAM;
   rd.socket      = server;
@@ -372,6 +413,71 @@ TEST_CASE("async_io sockets: TCP connect, accept, streams")
   socket_close(server, false);
   socket_close(client, false);
   socket_close(listener.h, false);
+  async_io_queue_destroy(q);
+}
+
+TEST_CASE("async_io sockets: readable wait holds no buffer")
+{
+  session s;
+  async_io_queue q{};
+  if (!create_queue(q))
+    return;
+  tcp_pair p = connect_pair(q);
+  async_io_readable_op r{};
+  r.header.kind = async_io_op_kind::ASYNC_IO_OP_READABLE;
+  r.socket      = p.server;
+
+  // Nothing sent: it waits, and cancelling ends it
+  submit(q, {&r.header});
+  async_io_completion out[1]{};
+  size_t count = 0;
+  const auto quiet =
+      async_io_queue_wait(q, out, 1, 1, deadline_after(50 * MS), count);
+  CHECK(quiet.result == async_io_wait_result::ASYNC_IO_WAIT_TIMED_OUT);
+  CHECK(count == 0);
+  async_io_queue_cancel(q, r.header);
+  std::vector<async_io_completion> done = collect(q, 1);
+  CHECK(done[0].result.result == async_io_result::ASYNC_IO_CANCELED);
+
+  // Data arrives: OK with 0 bytes, the data still waiting for a try-now
+  // receive
+  submit(q, {&r.header});
+  const char ping[] = "ping";
+  const socket_buffer piece{ping, 4};
+  size_t sent = 0;
+  REQUIRE(socket_send_stream(p.client, &piece, 1, sent).ok());
+  REQUIRE(sent == 4);
+  done = collect(q, 1);
+  INFO("readable native code: " << done[0].result.native_code);
+  REQUIRE(done[0].result.ok());
+  CHECK(done[0].op == &r.header);
+  CHECK(done[0].transferred == 0);
+  char in[16]  = {};
+  size_t total = 0;
+  while (total < 4)
+  {
+    const socket_mutable_buffer room{in + total, sizeof(in) - total};
+    size_t received = 0;
+    const auto st   = socket_receive_stream(p.server, &room, 1, received);
+    if (st.result == stream_receive_result::STREAM_RECEIVE_WOULD_BLOCK)
+      continue; // loopback hands the bytes over in pieces
+    REQUIRE(st.ok());
+    REQUIRE(received > 0);
+    total += received;
+  }
+  CHECK(::memcmp(in, "ping", 4) == 0);
+
+  // The peer stops sending: readable again, the receive reads the end
+  submit(q, {&r.header});
+  REQUIRE(socket_shutdown(p.client, socket_direction::SOCKET_DIRECTION_SEND).ok());
+  done = collect(q, 1);
+  REQUIRE(done[0].result.ok());
+  const socket_mutable_buffer room{in, sizeof(in)};
+  size_t received = 0;
+  REQUIRE(socket_receive_stream(p.server, &room, 1, received).ok());
+  CHECK(received == 0);
+
+  close_pair(p);
   async_io_queue_destroy(q);
 }
 
@@ -412,7 +518,7 @@ TEST_CASE("async_io sockets: refused connect and connected UDP")
   d.datagram.buffers      = &piece; // `to` all zero: the connected peer
   d.datagram.buffer_count = 1;
   submit(q, {&r.header, &d.header});
-  done = collect(q, 2);
+  done                            = collect(q, 2);
   const async_io_completion& sent = completion_of(done, d.header);
   const async_io_completion& got  = completion_of(done, r.header);
   CHECK(sent.result.ok());
@@ -455,8 +561,9 @@ TEST_CASE("async_io sockets: tracking")
   const bound u = bind_loopback(DATAGRAM);
   attach(q, u.h);
   detail::track_meta m{};
-  REQUIRE(detail::track_get(
-      detail::SOCKET_TRACK_TYPE, detail::socket_key(u.h.native), &m));
+  REQUIRE(
+      detail::track_get(
+          detail::SOCKET_TRACK_TYPE, detail::socket_key(u.h.native), &m));
   CHECK(m.words[detail::SOCKET_META_QUEUE] != 0);
   CHECK(m.words[detail::SOCKET_META_IN_FLIGHT] == 0);
 
@@ -468,13 +575,15 @@ TEST_CASE("async_io sockets: tracking")
   r.datagram.buffer   = in;
   r.datagram.capacity = sizeof(in);
   submit(q, {&r.header});
-  REQUIRE(detail::track_get(
-      detail::SOCKET_TRACK_TYPE, detail::socket_key(u.h.native), &m));
+  REQUIRE(
+      detail::track_get(
+          detail::SOCKET_TRACK_TYPE, detail::socket_key(u.h.native), &m));
   CHECK(m.words[detail::SOCKET_META_IN_FLIGHT] == 1);
   async_io_queue_cancel(q, r.header);
   (void)collect(q, 1);
-  REQUIRE(detail::track_get(
-      detail::SOCKET_TRACK_TYPE, detail::socket_key(u.h.native), &m));
+  REQUIRE(
+      detail::track_get(
+          detail::SOCKET_TRACK_TYPE, detail::socket_key(u.h.native), &m));
   CHECK(m.words[detail::SOCKET_META_IN_FLIGHT] == 0);
   socket_close(u.h, false);
   async_io_queue_destroy(q);
@@ -518,14 +627,26 @@ TEST_CASE("async_io sockets: precondition checks (user config)")
   const char byte = 's';
   const socket_buffer piece{&byte, 1};
   async_io_stream_send_op w1{};
-  w1.header.kind = async_io_op_kind::ASYNC_IO_OP_SEND_STREAM;
-  w1.socket      = client;
-  w1.buffers     = &piece;
-  w1.count       = 1;
+  w1.header.kind             = async_io_op_kind::ASYNC_IO_OP_SEND_STREAM;
+  w1.socket                  = client;
+  w1.buffers                 = &piece;
+  w1.count                   = 1;
   async_io_stream_send_op w2 = w1;
   before                     = osprim_test_assert_failures.load();
   submit(q, {&w1.header, &w2.header});
   CHECK(osprim_test_assert_failures.load() == before + 1);
+  (void)collect(q, 2);
+
+  // A readable wait counts as the socket's stream receive
+  async_io_readable_op r1{};
+  r1.header.kind          = async_io_op_kind::ASYNC_IO_OP_READABLE;
+  r1.socket               = server;
+  async_io_readable_op r2 = r1;
+  before                  = osprim_test_assert_failures.load();
+  submit(q, {&r1.header, &r2.header});
+  CHECK(osprim_test_assert_failures.load() == before + 1);
+  async_io_queue_cancel(q, r1.header);
+  async_io_queue_cancel(q, r2.header);
   (void)collect(q, 2);
 
   socket_close(server, false);

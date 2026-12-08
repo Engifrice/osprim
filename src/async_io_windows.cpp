@@ -244,6 +244,7 @@ namespace osprim
             return fail(R::ASYNC_IO_CONNECTION_RESET, e);
           break;
         case K::ASYNC_IO_OP_RECEIVE_STREAM:
+        case K::ASYNC_IO_OP_READABLE:
           if (is_reset(e))
             return fail(R::ASYNC_IO_CONNECTION_RESET, e);
           if (is_timeout(e))
@@ -517,6 +518,18 @@ namespace osprim
           return started(
               ::WSARecv(
                   as_socket(op.socket.native), pieces, op.count, nullptr, &flags, ov,
+                  nullptr));
+        }
+        case K::ASYNC_IO_OP_READABLE:
+        {
+          // A zero-byte receive: completes once data, the end of the stream
+          // or an error is waiting, and copies nothing
+          auto& op    = detail::async_io_op_as<async_io_readable_op>(h);
+          WSABUF none = {0, nullptr};
+          DWORD flags = 0;
+          return started(
+              ::WSARecv(
+                  as_socket(op.socket.native), &none, 1, nullptr, &flags, ov,
                   nullptr));
         }
         case K::ASYNC_IO_OP_SEND_DATAGRAM:

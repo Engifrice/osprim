@@ -822,7 +822,9 @@ namespace osprim
             && offsetof(async_io_stream_send_op, socket)
                    == offsetof(async_io_pool_stream_receive_op, socket)
             && offsetof(async_io_stream_send_op, socket)
-                   == offsetof(async_io_pool_datagram_receive_op, socket));
+                   == offsetof(async_io_pool_datagram_receive_op, socket)
+            && offsetof(async_io_stream_send_op, socket)
+                   == offsetof(async_io_readable_op, socket));
         return async_io_op_as<async_io_stream_send_op>(op).socket;
       }
 

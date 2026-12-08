@@ -13,6 +13,8 @@
  * | Let a file be used with a queue               | async_io_queue_attach()        |
  * | Let a socket be used with a queue             | async_io_queue_attach_socket() |
  * | Start operations                              | async_io_queue_submit()        |
+ * | Learn that a TCP socket has data, holding no  | async_io_readable_op           |
+ * | buffer while it waits                         |                                |
  * | Collect finished operations, with a deadline  | async_io_queue_wait()          |
  * | Stop an operation early                       | async_io_queue_cancel()        |
  * | Wake the queue's owner from another thread    | async_io_queue_wake()          |
@@ -44,7 +46,8 @@
  *   calls, because no Windows backend performs them asynchronously.
  * - Sockets opened by socket_open() or accepted by osprim: stream sends
  *   and receives, datagram sends and receives (one datagram per
- *   operation), TCP connect and accept.
+ *   operation), TCP connect and accept, and waiting until a TCP socket is
+ *   readable.
  * - Operations are owned by the caller: the library never allocates. Each
  *   kind has its own struct (async_io_file_op, async_io_stream_send_op,
  *   ...), whose first member is an async_io_op_header: submission takes
@@ -76,7 +79,8 @@
  * - Sockets: at most one stream send and one stream receive in flight per
  *   socket (io_uring does not keep two sends of one socket in order: a
  *   short first send could be overtaken), and no try-now receive while a
- *   queued one is in flight on the same TCP socket. A queued send may
+ *   queued one is in flight on the same TCP socket. A readable wait counts
+ *   as the socket's stream receive. A queued send may
  *   finish short: submit the rest once its completion was returned.
  * - Close a socket only with none of its operations in flight: cancel
  *   them and collect their completions first. Linux keeps them running
@@ -407,6 +411,7 @@ namespace osprim
       ASYNC_IO_OP_ACCEPT,                ///< async_io_accept_op
       ASYNC_IO_OP_RECEIVE_STREAM_POOL,   ///< async_io_pool_stream_receive_op
       ASYNC_IO_OP_RECEIVE_DATAGRAM_POOL, ///< async_io_pool_datagram_receive_op
+      ASYNC_IO_OP_READABLE,              ///< async_io_readable_op
     };
 
     /// @brief The first member of every operation struct. The caller sets
@@ -573,18 +578,37 @@ namespace osprim
       async_io_pool* pool;
     };
 
+    /// @brief Waits until a connected TCP socket is readable: a try-now
+    /// receive would return data, the end of the stream or the connection's
+    /// error instead of "nothing waiting". Holds no buffer while it waits,
+    /// so many quiet connections cost no receive memory: the caller then
+    /// reads with socket_receive_stream() into a buffer it picks at that
+    /// moment.
+    /// Completes OK with `transferred` 0 when readable. Windows reports a
+    /// broken connection to the wait itself (CONNECTION_RESET, TIMED_OUT);
+    /// Linux reports it to the receive that follows. Counts as the socket's
+    /// one stream receive while in flight. Windows: a zero-byte WSARecv;
+    /// Linux: a single-shot poll for POLLIN.
+    struct async_io_readable_op
+    {
+      /// @brief `kind` is ASYNC_IO_OP_READABLE.
+      async_io_op_header header;
+      /// @brief A connected STREAM socket attached to the queue.
+      socket_handle socket;
+    };
+
     /// @brief How an operation ended. Each value says which kinds produce it.
     enum class async_io_result : uint8_t
     {
-      ASYNC_IO_OK, ///< Any kind. READ, WRITE: `transferred` < `size` at the end of the file (READ), or when space ran out (WRITE). RECEIVE_STREAM: 0 bytes is the end of the stream. RECEIVE_DATAGRAM: a truncated datagram sets `datagram.truncated`
+      ASYNC_IO_OK, ///< Any kind. READ, WRITE: `transferred` < `size` at the end of the file (READ), or when space ran out (WRITE). RECEIVE_STREAM: 0 bytes is the end of the stream. READABLE: the socket is readable (0 bytes). RECEIVE_DATAGRAM: a truncated datagram sets `datagram.truncated`
       ASYNC_IO_CANCELED, ///< Any kind: async_io_queue_cancel() stopped it (`transferred` may be > 0)
       ASYNC_IO_NO_SPACE,       ///< WRITE: disk full or quota reached
       ASYNC_IO_FILE_TOO_LARGE, ///< WRITE: above the filesystem's file size limit
       ASYNC_IO_IO_ERROR,       ///< READ, WRITE: the device failed
       ASYNC_IO_MISALIGNED, ///< READ, WRITE: unbuffered file and unaligned offset, size or buffer
       ASYNC_IO_SYSTEM_ERROR,     ///< Any kind: any other refusal (see native_code)
-      ASYNC_IO_CONNECTION_RESET, ///< SEND_STREAM, RECEIVE_STREAM: the connection was reset or aborted. ACCEPT: a waiting connection was reset by its peer (submit again)
-      ASYNC_IO_TIMED_OUT, ///< RECEIVE_STREAM: the peer stopped answering (retransmissions or keepalives). CONNECT: the peer never answered
+      ASYNC_IO_CONNECTION_RESET, ///< SEND_STREAM, RECEIVE_STREAM, READABLE (Windows): the connection was reset or aborted. ACCEPT: a waiting connection was reset by its peer (submit again)
+      ASYNC_IO_TIMED_OUT, ///< RECEIVE_STREAM, READABLE (Windows): the peer stopped answering (retransmissions or keepalives). CONNECT: the peer never answered
       ASYNC_IO_REFUSED, ///< CONNECT: nothing listens on the peer's port. SEND_DATAGRAM, RECEIVE_DATAGRAM: connected socket, the peer's port was reported closed (once; the socket keeps working)
       ASYNC_IO_UNREACHABLE, ///< CONNECT, SEND_DATAGRAM: no route to the network or host
       ASYNC_IO_ACCESS_DENIED, ///< CONNECT, SEND_DATAGRAM: firewall rules; broadcast without socket_set_broadcast()
@@ -605,7 +629,7 @@ namespace osprim
       /// `more` is set.
       async_io_op_header* op;
       status<async_io_result> result;
-      /// @brief Bytes transferred (0 for CONNECT and ACCEPT).
+      /// @brief Bytes transferred (0 for CONNECT, ACCEPT and READABLE).
       uint32_t transferred;
       /// @brief The accepted socket (ACCEPT completing OK only).
       native_socket_t accepted;
@@ -645,11 +669,11 @@ namespace osprim
     /// `size` <= FILE_IO_MAX, `offset` + `size` <= INT64_MAX, unbuffered
     /// files aligned (checked in tracked builds). Socket operations: the
     /// socket attached to `q`, of the kind the operation needs (STREAM for
-    /// streams, CONNECT and ACCEPT; DATAGRAM for datagrams), piece counts
-    /// and datagram fields as for the try-now calls, at most one stream
-    /// send and one stream receive (pooled or not) in flight per socket
-    /// (checked in tracked builds). Pooled receives: a pool of `q` (checked
-    /// in tracked builds)
+    /// streams, CONNECT, ACCEPT and READABLE; DATAGRAM for datagrams),
+    /// piece counts and datagram fields as for the try-now calls, at most
+    /// one stream send and one stream receive (pooled or not, or a readable
+    /// wait) in flight per socket (checked in tracked builds). Pooled
+    /// receives: a pool of `q` (checked in tracked builds)
     OSPRIM_API status<async_io_submit_result> async_io_queue_submit(
         async_io_queue& q, async_io_op_header* const* ops, size_t count,
         size_t& submitted,

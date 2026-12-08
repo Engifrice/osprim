@@ -588,6 +588,8 @@ namespace osprim
         }
         case K::ASYNC_IO_OP_CONNECT:
           return;
+        case K::ASYNC_IO_OP_READABLE:
+          return; // `res` is the poll's event mask, not a byte count
         default:
           c.transferred = static_cast<uint32_t>(res);
           return;
@@ -1108,6 +1110,16 @@ namespace osprim
               sqe->flags     = SQE_BUFFER_SELECT;
               sqe->buf_group = pool_state(*op.pool)->group;
               sqe->ioprio    = RECV_MULTISHOT;
+              break;
+            }
+            case K::ASYNC_IO_OP_READABLE:
+            {
+              // Single-shot: POLLIN also fires at the end of the stream, and
+              // the kernel always reports POLLERR and POLLHUP
+              auto& op         = detail::async_io_op_as<async_io_readable_op>(h);
+              sqe->opcode      = OP_POLL_ADD;
+              sqe->fd          = op.socket.native;
+              sqe->poll_events = POLLIN;
               break;
             }
             }

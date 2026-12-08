@@ -15,9 +15,10 @@
  *   stays after the queue is destroyed, as the attachment does on Windows.
  * - Sockets get the same word (SOCKET_META_QUEUE), plus counts of their
  *   queued operations in flight: submission checks that at most one stream
- *   send and one stream receive are in flight, socket_close() that none
- *   is. Counts are taken before the platform call and given back for the
- *   operations it did not start; waits give back the ones they return.
+ *   send and one stream receive (a readable wait counts as one) are in
+ *   flight, socket_close() that none is. Counts are taken before the
+ *   platform call and given back for the operations it did not start;
+ *   waits give back the ones they return.
  * - An accepted socket is tracked by the wait that returns it, under the
  *   location of the submission (kept in the accept's native area).
  * - A multishot receive stays counted until its completion without `more`.
@@ -191,6 +192,16 @@ namespace osprim
               op.pool != nullptr, "osprim::async_io_queue_submit: null pool");
           return;
         }
+        case K::ASYNC_IO_OP_READABLE:
+        {
+          const auto& op = detail::async_io_op_as<async_io_readable_op>(h);
+          (void)op; // only read by OSPRIM_ASSERT, which may be compiled out
+          // A zero-byte receive on UDP would take a datagram and drop it
+          OSPRIM_ASSERT(
+              is_stream(op.socket),
+              "osprim::async_io_queue_submit: readable wait on a DATAGRAM socket");
+          return;
+        }
         }
         OSPRIM_ASSERT(false, "osprim::async_io_queue_submit: invalid kind");
       }
@@ -224,7 +235,8 @@ namespace osprim
         const bool send = h.kind == async_io_op_kind::ASYNC_IO_OP_SEND_STREAM;
         const bool receive =
             h.kind == async_io_op_kind::ASYNC_IO_OP_RECEIVE_STREAM
-            || h.kind == async_io_op_kind::ASYNC_IO_OP_RECEIVE_STREAM_POOL;
+            || h.kind == async_io_op_kind::ASYNC_IO_OP_RECEIVE_STREAM_POOL
+            || h.kind == async_io_op_kind::ASYNC_IO_OP_READABLE;
         if (delta > 0)
         {
           (void)id;
