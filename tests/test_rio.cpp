@@ -401,6 +401,46 @@ TEST_CASE("rio: meta buffers in another region than the payloads")
   rio_region_deregister(data_region);
 }
 
+TEST_CASE("rio: an empty datagram, sent without a data buffer")
+{
+  if constexpr (!RIO_AVAILABLE)
+    return;
+  session s;
+  auto m = std::make_unique<memory>();
+  rio_region region{};
+  register_region(*m, region);
+  rio_completion_queue cq{};
+  create_cq(cq, 16);
+  const bound rx = bind_loopback(true);
+  const bound tx = bind_loopback(true);
+  rio_request_queue rrq{};
+  rio_request_queue trq{};
+  create_rq(rx.h, cq, 2, 2, rrq);
+  create_rq(tx.h, cq, 2, 2, trq);
+
+  post_receives(rrq, {receive_record(region, 0, 1)});
+  // Size 0: no region needed for the payload
+  post_sends(trq, {send_record(rio_buffer{nullptr, 0, 0}, meta_of(region, 1), rx.ep, 2)});
+  const std::vector<rio_completion> done = dequeue(cq, 2);
+  INFO("send native code: " << completion_of(done, 2).result.native_code);
+  INFO("receive native code: " << completion_of(done, 1).result.native_code);
+  REQUIRE(completion_of(done, 2).result.ok());
+  CHECK(completion_of(done, 2).transferred == 0);
+  const rio_completion& got = completion_of(done, 1);
+  REQUIRE(got.result.ok());
+  CHECK(got.transferred == 0);
+  datagram_receive out{};
+  rio_datagram(meta_of(region, 0), got, out);
+  CHECK(out.size == 0);
+  CHECK(!out.truncated);
+  CHECK(out.from.port == tx.ep.port);
+
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+  rio_completion_queue_destroy(cq);
+  rio_region_deregister(region);
+}
+
 TEST_CASE("rio: segmentation and truncation")
 {
   if constexpr (!RIO_AVAILABLE)

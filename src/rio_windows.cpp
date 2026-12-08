@@ -378,10 +378,16 @@ namespace osprim
                 start + CONTROL_OFFSET + CONTROL_BASE, m.Control.buf, m.Control.len);
             ctl = slice(meta, r.meta.offset + CONTROL_OFFSET, total);
           }
-          RIO_BUF data = slice(
-              rio_state<region_state>(*r.data.region), r.data.offset, r.data.size);
+          // An empty datagram goes without a data buffer (pData NULL, count
+          // 0), the form RIO documents for UDP sockets
+          RIO_BUF data{};
+          const bool has_data = r.data.size != 0;
+          if (has_data)
+            data = slice(
+                rio_state<region_state>(*r.data.region), r.data.offset, r.data.size);
           if (!t->RIOSendEx(
-                  q, &data, 1, nullptr, m.name != nullptr ? &to : nullptr,
+                  q, has_data ? &data : nullptr, has_data ? 1 : 0, nullptr,
+                  m.name != nullptr ? &to : nullptr,
                   m.Control.len != 0 ? &ctl : nullptr, nullptr, RIO_MSG_DEFER,
                   context_of(r.user)))
           {

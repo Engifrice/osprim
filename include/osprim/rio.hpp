@@ -128,7 +128,8 @@ namespace osprim
         std::source_location loc = std::source_location::current()) noexcept;
 
     /// @brief Bytes inside a region. A payload (`data`): any offset, `size`
-    /// at least 1. A meta buffer (`meta`): an 8-byte aligned offset (the
+    /// at least 1, except a send's, where `size` 0 sends an empty datagram
+    /// (`region` and `offset` then ignored). A meta buffer (`meta`): an 8-byte aligned offset (the
     /// control data needs it), `size` at least RIO_DATAGRAM_OVERHEAD (only
     /// the first RIO_DATAGRAM_OVERHEAD bytes are used). Both: `offset` +
     /// `size` within the region.
@@ -280,7 +281,7 @@ namespace osprim
     /// @brief One datagram to send.
     struct rio_datagram_send
     {
-      /// @brief The payload (not modified)
+      /// @brief The payload (not modified); `size` 0: an empty datagram
       rio_buffer data;
       /// @brief Written by osprim: the destination and control data
       rio_buffer meta;

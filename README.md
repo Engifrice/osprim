@@ -307,7 +307,7 @@ A `file_handle` is the native handle: no state outside handle tracking, free to 
 | Sleep until requests finish                  | `rio_completion_queue_arm()`, then `async_io_queue_wait()` |
 | Read a received datagram's sender and extras | `rio_datagram()`                                           |
 
-- **Buffers** are named by region and offset. Each request names two: `data`, the payload alone, anywhere in a region, and `meta`, `RIO_DATAGRAM_OVERHEAD` bytes (8-byte aligned) for the addresses, flags and control data, in the same region or another one. A received payload is sent back where it is, with any meta buffer. Records keep the meanings of `datagram_send` (destination, source address, ECN, segment size) and the try-now extras.
+- **Buffers** are named by region and offset. Each request names two: `data`, the payload alone, anywhere in a region, and `meta`, `RIO_DATAGRAM_OVERHEAD` bytes (8-byte aligned) for the addresses, flags and control data, in the same region or another one. A received payload is sent back where it is, with any meta buffer. A send of size 0 is an empty datagram, posted without a data buffer. Records keep the meanings of `datagram_send` (destination, source address, ECN, segment size) and the try-now extras.
 - **Completions** carry the request's `user` value, an `async_io_result` and the payload bytes. Truncation is `OK`; `rio_datagram()` reports it, decoding the receive's meta buffer.
 - **Posting** stops at a full request queue (`OK`, fewer posted) and refuses a destination of the wrong family before any system call (`WRONG_FAMILY`).
 - **Waking:** a completion queue created with `wake` makes that async I/O queue's wait return early once per `rio_completion_queue_arm()`. Loop: dequeue until empty, arm, wait.

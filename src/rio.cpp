@@ -321,11 +321,11 @@ namespace osprim
           "osprim::rio_request_queue_send: null records");
       for (size_t i = 0; i < count; ++i)
         OSPRIM_ASSERT(
-            data_valid(records[i].data) && meta_valid(records[i].meta)
-                && records[i].to.reserved == 0 && records[i].local.reserved == 0,
-            "osprim::rio_request_queue_send: empty payload, buffer outside its "
-            "region, meta misaligned or below RIO_DATAGRAM_OVERHEAD, or reserved "
-            "not 0");
+            (records[i].data.size == 0 || data_valid(records[i].data))
+                && meta_valid(records[i].meta) && records[i].to.reserved == 0
+                && records[i].local.reserved == 0,
+            "osprim::rio_request_queue_send: payload outside its region, meta "
+            "misaligned or below RIO_DATAGRAM_OVERHEAD, or reserved not 0");
       posted = 0;
       const status<rio_post_result> s =
           detail::platform_rio_request_queue_send(rq, records, count, &posted);
