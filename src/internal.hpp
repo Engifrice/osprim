@@ -1238,8 +1238,8 @@ namespace osprim
       status<rio_post_result> platform_rio_request_queue_receive(
           rio_request_queue& rq, const rio_datagram_receive* records, size_t count,
           size_t* posted) noexcept;
-      const void* platform_rio_datagram(
-          const rio_region& region, uint32_t offset, const rio_completion& c,
+      void platform_rio_datagram(
+          const rio_buffer& meta, const rio_completion& c,
           datagram_receive& out) noexcept;
 #endif
 

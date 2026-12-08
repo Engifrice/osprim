@@ -35,10 +35,11 @@
  *   binding, connecting and closing work as usual. One request queue per
  *   socket, living as long as the socket.
  * - Memory: requests name memory by region and offset. A region is caller
- *   memory locked by the OS until rio_region_deregister(). Each request's
- *   buffer starts with RIO_DATAGRAM_OVERHEAD bytes osprim and the OS use
- *   for the addresses and control data; the payload follows. The buffer
- *   belongs to the OS from posting until its completion is dequeued.
+ *   memory locked by the OS until rio_region_deregister(). Each request
+ *   names two buffers: `data`, the payload only, anywhere in a region, and
+ *   `meta`, RIO_DATAGRAM_OVERHEAD bytes osprim and the OS use for the
+ *   addresses, flags and control data, in the same region or another one.
+ *   Both belong to the OS from posting until the completion is dequeued.
  * - Every posted request completes exactly once, through
  *   rio_completion_queue_dequeue(), with the `user` value it was posted
  *   with: success, failure and the aborts of socket_close() alike.
@@ -84,11 +85,10 @@ namespace osprim
     inline constexpr size_t RIO_REQUEST_QUEUE_NATIVE_SIZE    = 8;
 #endif
 
-    /// @brief Room at the start of every request's buffer, before the
-    /// payload: the peer's address (32 bytes), the local address (32), the
-    /// flags (8) and the control data (168). The same for sends and
-    /// receives, so a received buffer can be sent back with its payload in
-    /// place.
+    /// @brief Bytes of every request's `meta` buffer: the peer's address
+    /// (32 bytes), the local address (32), the flags (8) and the control
+    /// data (168). The same for sends and receives: a received payload can
+    /// be sent back in place, with any meta buffer.
     inline constexpr uint32_t RIO_DATAGRAM_OVERHEAD = 240;
 
     /*****************************/
@@ -127,15 +127,15 @@ namespace osprim
         rio_region& region,
         std::source_location loc = std::source_location::current()) noexcept;
 
-    /// @brief A buffer inside a region: the overhead, then the payload at
-    /// `offset` + RIO_DATAGRAM_OVERHEAD.
+    /// @brief Bytes inside a region. A payload (`data`): any offset, `size`
+    /// at least 1. A meta buffer (`meta`): an 8-byte aligned offset (the
+    /// control data needs it), `size` at least RIO_DATAGRAM_OVERHEAD (only
+    /// the first RIO_DATAGRAM_OVERHEAD bytes are used). Both: `offset` +
+    /// `size` within the region.
     struct rio_buffer
     {
       const rio_region* region;
-      /// @brief 8-byte aligned
       uint32_t offset;
-      /// @brief Above RIO_DATAGRAM_OVERHEAD; `offset` + `size` within the
-      /// region
       uint32_t size;
     };
 
@@ -221,7 +221,7 @@ namespace osprim
       /// come back as SYSTEM_ERROR with WSAEINVAL, which Windows also gives
       /// for malformed control data).
       status<async_io_result> result;
-      /// @brief Payload bytes sent or received (the overhead is not counted).
+      /// @brief Payload bytes sent or received.
       uint32_t transferred;
     };
 
@@ -280,9 +280,10 @@ namespace osprim
     /// @brief One datagram to send.
     struct rio_datagram_send
     {
-      /// @brief The buffer: its first RIO_DATAGRAM_OVERHEAD bytes are
-      /// written by osprim, the payload is the rest
+      /// @brief The payload (not modified)
       rio_buffer data;
+      /// @brief Written by osprim: the destination and control data
+      rio_buffer meta;
       /// @brief As datagram_send::to (all zero: the connected peer)
       ip_endpoint to;
       /// @brief As datagram_send::local
@@ -298,9 +299,11 @@ namespace osprim
     /// @brief One datagram to receive.
     struct rio_datagram_receive
     {
-      /// @brief The buffer: the payload lands after its first
-      /// RIO_DATAGRAM_OVERHEAD bytes
+      /// @brief Where the payload lands
       rio_buffer data;
+      /// @brief Where the OS writes the sender, flags and control data, read
+      /// back by rio_datagram()
+      rio_buffer meta;
       /// @brief Returned in the completion
       uint64_t user;
     };
@@ -333,15 +336,12 @@ namespace osprim
     /// @brief Decodes a received datagram: fills `out` as
     /// socket_receive_datagrams() does (`buffer` and `capacity` are left
     /// alone; `size` is the stored payload, `truncated` tells that the
-    /// datagram was larger).
-    /// @param region, offset The buffer the receive was posted with
+    /// datagram was larger). The payload is in the receive's `data` buffer.
+    /// @param meta The meta buffer the receive was posted with
     /// @param c Its completion
-    /// @return The payload, `out.size` bytes, at `offset` +
-    /// RIO_DATAGRAM_OVERHEAD
-    /// @pre `c` is the OK completion of a receive posted at `offset` in
-    /// `region`
-    OSPRIM_API const void* rio_datagram(
-        const rio_region& region, uint32_t offset, const rio_completion& c,
+    /// @pre `c` is the OK completion of a receive posted with `meta`
+    OSPRIM_API void rio_datagram(
+        const rio_buffer& meta, const rio_completion& c,
         datagram_receive& out) noexcept;
   } // namespace v0_1
 } // namespace osprim

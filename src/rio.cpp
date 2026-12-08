@@ -27,14 +27,27 @@ namespace osprim
     namespace
     {
 #if OSPRIM_OS_WINDOWS
-      /// @brief Only read by OSPRIM_ASSERT, which may be compiled out.
-      [[maybe_unused]] bool buffer_valid(const rio_buffer& b) noexcept
+      /// @brief `b` lies inside its region. Only read by OSPRIM_ASSERT,
+      /// which may be compiled out.
+      [[maybe_unused]] bool inside_region(const rio_buffer& b) noexcept
       {
-        if (b.region == nullptr || b.offset % 8 != 0
-            || b.size <= RIO_DATAGRAM_OVERHEAD)
+        if (b.region == nullptr)
           return false;
         const auto* r = detail::rio_state<detail::rio_region_state>(*b.region);
         return b.offset <= r->size && b.size <= r->size - b.offset;
+      }
+
+      /// @brief A valid payload buffer (see rio_buffer).
+      [[maybe_unused]] bool data_valid(const rio_buffer& b) noexcept
+      {
+        return b.size != 0 && inside_region(b);
+      }
+
+      /// @brief A valid meta buffer (see rio_buffer).
+      [[maybe_unused]] bool meta_valid(const rio_buffer& b) noexcept
+      {
+        return b.offset % 8 == 0 && b.size >= RIO_DATAGRAM_OVERHEAD
+               && inside_region(b);
       }
 
   #if OSPRIM_TRACKING
@@ -308,10 +321,11 @@ namespace osprim
           "osprim::rio_request_queue_send: null records");
       for (size_t i = 0; i < count; ++i)
         OSPRIM_ASSERT(
-            buffer_valid(records[i].data) && records[i].to.reserved == 0
-                && records[i].local.reserved == 0,
-            "osprim::rio_request_queue_send: buffer outside its region, "
-            "misaligned or not above RIO_DATAGRAM_OVERHEAD, or reserved not 0");
+            data_valid(records[i].data) && meta_valid(records[i].meta)
+                && records[i].to.reserved == 0 && records[i].local.reserved == 0,
+            "osprim::rio_request_queue_send: empty payload, buffer outside its "
+            "region, meta misaligned or below RIO_DATAGRAM_OVERHEAD, or reserved "
+            "not 0");
       posted = 0;
       const status<rio_post_result> s =
           detail::platform_rio_request_queue_send(rq, records, count, &posted);
@@ -341,9 +355,9 @@ namespace osprim
           "osprim::rio_request_queue_receive: null records");
       for (size_t i = 0; i < count; ++i)
         OSPRIM_ASSERT(
-            buffer_valid(records[i].data),
-            "osprim::rio_request_queue_receive: buffer outside its region, "
-            "misaligned or not above RIO_DATAGRAM_OVERHEAD");
+            data_valid(records[i].data) && meta_valid(records[i].meta),
+            "osprim::rio_request_queue_receive: empty payload, buffer outside "
+            "its region, or meta misaligned or below RIO_DATAGRAM_OVERHEAD");
       posted = 0;
       const status<rio_post_result> s =
           detail::platform_rio_request_queue_receive(rq, records, count, &posted);
@@ -363,23 +377,21 @@ namespace osprim
 #endif
     }
 
-    const void* rio_datagram(
-        const rio_region& region, uint32_t offset, const rio_completion& c,
+    void rio_datagram(
+        const rio_buffer& meta, const rio_completion& c,
         datagram_receive& out) noexcept
     {
 #if OSPRIM_OS_WINDOWS
       OSPRIM_ASSERT(
-          offset % 8 == 0
-              && offset < detail::rio_state<detail::rio_region_state>(region)->size,
-          "osprim::rio_datagram: offset misaligned or outside the region");
-      return detail::platform_rio_datagram(region, offset, c, out);
+          meta_valid(meta),
+          "osprim::rio_datagram: meta outside its region, misaligned or below "
+          "RIO_DATAGRAM_OVERHEAD");
+      detail::platform_rio_datagram(meta, c, out);
 #else
-      (void)region;
-      (void)offset;
+      (void)meta;
       (void)c;
       (void)out;
       OSPRIM_ASSERT(false, "osprim::rio_datagram: no region can exist");
-      return nullptr;
 #endif
     }
   } // namespace v0_1

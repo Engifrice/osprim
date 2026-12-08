@@ -1,7 +1,8 @@
 /*****************************************************************/ /**
  * @file   test_rio.cpp
- * @brief  Registered I/O: datagrams with extras, a received buffer sent
- * back in place, segmentation, truncation, a full request queue, WRONG_FAMILY
+ * @brief  Registered I/O: datagrams with extras, a received payload sent
+ * back in place, meta buffers in another region, segmentation, truncation,
+ * a full request queue, WRONG_FAMILY
  * without a system call, aborts by socket_close(), connected UDP, waking
  * an async I/O queue, completion queue room, and the tracking checks.
  * Loopback IPv4 only.
@@ -32,8 +33,8 @@ namespace
 
   constexpr socket_kind DATAGRAM = socket_kind::SOCKET_KIND_DATAGRAM;
 
-  /// @brief Bytes per request buffer in the tests: the overhead, then the
-  /// payload.
+  /// @brief Bytes per slot in the tests: a meta buffer, then the payload
+  /// room.
   constexpr uint32_t SLOT  = 2048;
   constexpr uint32_t SLOTS = 32;
 
@@ -124,12 +125,26 @@ namespace
     REQUIRE(s.ok());
   }
 
-  /// @brief Slot `i` of the region, with room for `payload` bytes.
-  rio_buffer slot(
+  /// @brief The payload of slot `i` of the region, `payload` bytes.
+  rio_buffer data_of(
       const rio_region& r, uint32_t i,
       uint32_t payload = SLOT - RIO_DATAGRAM_OVERHEAD)
   {
-    return rio_buffer{&r, i * SLOT, RIO_DATAGRAM_OVERHEAD + payload};
+    return rio_buffer{&r, i * SLOT + RIO_DATAGRAM_OVERHEAD, payload};
+  }
+
+  /// @brief The meta buffer of slot `i` of the region.
+  rio_buffer meta_of(const rio_region& r, uint32_t i)
+  {
+    return rio_buffer{&r, i * SLOT, RIO_DATAGRAM_OVERHEAD};
+  }
+
+  /// @brief A receive into slot `i` (its payload room and meta buffer).
+  rio_datagram_receive receive_record(
+      const rio_region& r, uint32_t i, uint64_t user,
+      uint32_t payload = SLOT - RIO_DATAGRAM_OVERHEAD)
+  {
+    return rio_datagram_receive{data_of(r, i, payload), meta_of(r, i), user};
   }
 
   unsigned char* payload_of(memory& m, uint32_t i)
@@ -159,13 +174,23 @@ namespace
   }
 
   rio_datagram_send send_record(
-      const rio_buffer& data, const ip_endpoint& to, uint64_t user)
+      const rio_buffer& data, const rio_buffer& meta, const ip_endpoint& to,
+      uint64_t user)
   {
     rio_datagram_send d{};
     d.data = data;
+    d.meta = meta;
     d.to   = to;
     d.user = user;
     return d;
+  }
+
+  /// @brief A send of `payload` bytes from slot `i`, with its meta buffer.
+  rio_datagram_send send_record(
+      const rio_region& r, uint32_t i, uint32_t payload, const ip_endpoint& to,
+      uint64_t user)
+  {
+    return send_record(data_of(r, i, payload), meta_of(r, i), to, user);
   }
 
   /// @brief Dequeues exactly `n` completions, polling (10 s at most).
@@ -262,9 +287,9 @@ TEST_CASE("rio: datagrams with extras, and a reply in place")
   create_rq(tx.h, cq, 4, 4, trq);
 
   // A receive waiting before the send; the send chooses its source and ECN
-  post_receives(rrq, {{slot(region, 0), 1}});
+  post_receives(rrq, {receive_record(region, 0, 1)});
   ::memcpy(payload_of(*mem, 1), "hello rio", 9);
-  rio_datagram_send d = send_record(slot(region, 1, 9), rx.ep, 2);
+  rio_datagram_send d = send_record(region, 1, 9, rx.ep, 2);
   d.local             = loopback();
   d.ecn               = 2;
   post_sends(trq, {d});
@@ -278,8 +303,8 @@ TEST_CASE("rio: datagrams with extras, and a reply in place")
   CHECK(sent.transferred == 9);
   CHECK(got.transferred == 9);
   datagram_receive out{};
-  const void* payload = rio_datagram(region, 0, got, out);
-  CHECK(payload == payload_of(*mem, 0));
+  rio_datagram(meta_of(region, 0), got, out);
+  const void* payload = payload_of(*mem, 0);
   CHECK(out.size == 9);
   CHECK(::memcmp(payload, "hello rio", 9) == 0);
   CHECK_FALSE(out.truncated);
@@ -296,18 +321,19 @@ TEST_CASE("rio: datagrams with extras, and a reply in place")
     CHECK(out.ecn == 2);
   }
 
-  // The received buffer goes back to the sender as it is
-  post_receives(trq, {{slot(region, 2), 3}});
+  // The received payload goes back to the sender where it is, with the
+  // meta buffer of another slot
+  post_receives(trq, {receive_record(region, 2, 3)});
   post_sends(
       rrq,
-      {send_record(
-          rio_buffer{&region, 0, RIO_DATAGRAM_OVERHEAD + out.size}, out.from, 4)});
+      {send_record(data_of(region, 0, out.size), meta_of(region, 6), out.from, 4)});
   done = dequeue(cq, 2);
   REQUIRE(completion_of(done, 4).result.ok());
   const rio_completion& back = completion_of(done, 3);
   REQUIRE(back.result.ok());
   datagram_receive echo{};
-  payload = rio_datagram(region, 2 * SLOT, back, echo);
+  rio_datagram(meta_of(region, 2), back, echo);
+  payload = payload_of(*mem, 2);
   CHECK(echo.size == 9);
   CHECK(::memcmp(payload, "hello rio", 9) == 0);
   CHECK(echo.from.port == rx.ep.port);
@@ -316,6 +342,63 @@ TEST_CASE("rio: datagrams with extras, and a reply in place")
   socket_close(rx.h, false);
   rio_completion_queue_destroy(cq);
   rio_region_deregister(region);
+}
+
+TEST_CASE("rio: meta buffers in another region than the payloads")
+{
+  if constexpr (!RIO_AVAILABLE)
+    return;
+  session s;
+  auto payloads = std::make_unique<memory>();
+  auto metas    = std::make_unique<memory>();
+  rio_region data_region{};
+  rio_region meta_region{};
+  register_region(*payloads, data_region);
+  register_region(*metas, meta_region);
+  rio_completion_queue cq{};
+  create_cq(cq, 16);
+  const bound rx         = bind_loopback(true);
+  const bound tx         = bind_loopback(true);
+  datagram_extra granted = datagram_extra::DATAGRAM_EXTRA_NONE;
+  (void)socket_set_receive_extras(rx.h, datagram_extra::DATAGRAM_EXTRA_ECN, granted);
+  rio_request_queue rrq{};
+  rio_request_queue trq{};
+  create_rq(rx.h, cq, 2, 2, rrq);
+  create_rq(tx.h, cq, 2, 2, trq);
+
+  // Payloads at odd offsets of one region, meta buffers in the other
+  const rio_buffer rx_data{&data_region, 3, 64};
+  const rio_buffer rx_meta{&meta_region, 0, RIO_DATAGRAM_OVERHEAD};
+  const rio_buffer tx_data{&data_region, 1001, 11};
+  const rio_buffer tx_meta{&meta_region, 256, RIO_DATAGRAM_OVERHEAD};
+  ::memcpy(payloads->bytes + 1001, "other place", 11);
+  post_receives(rrq, {rio_datagram_receive{rx_data, rx_meta, 1}});
+  rio_datagram_send d = send_record(tx_data, tx_meta, rx.ep, 2);
+  d.ecn               = 1;
+  post_sends(trq, {d});
+  const std::vector<rio_completion> done = dequeue(cq, 2);
+  INFO("send native code: " << completion_of(done, 2).result.native_code);
+  INFO("receive native code: " << completion_of(done, 1).result.native_code);
+  REQUIRE(completion_of(done, 2).result.ok());
+  const rio_completion& got = completion_of(done, 1);
+  REQUIRE(got.result.ok());
+  CHECK(got.transferred == 11);
+  datagram_receive out{};
+  rio_datagram(rx_meta, got, out);
+  CHECK(out.size == 11);
+  CHECK(::memcmp(payloads->bytes + 3, "other place", 11) == 0);
+  CHECK(out.from.port == tx.ep.port);
+  if (has(granted, datagram_extra::DATAGRAM_EXTRA_ECN))
+  {
+    CHECK(has(out.present, datagram_extra::DATAGRAM_EXTRA_ECN));
+    CHECK(out.ecn == 1);
+  }
+
+  socket_close(tx.h, false);
+  socket_close(rx.h, false);
+  rio_completion_queue_destroy(cq);
+  rio_region_deregister(meta_region);
+  rio_region_deregister(data_region);
 }
 
 TEST_CASE("rio: segmentation and truncation")
@@ -341,9 +424,10 @@ TEST_CASE("rio: segmentation and truncation")
   {
     // 300 bytes cut into packets of 100
     post_receives(
-        rrq, {{slot(region, 0), 1}, {slot(region, 1), 2}, {slot(region, 2), 3}});
+        rrq, {receive_record(region, 0, 1), receive_record(region, 1, 2),
+              receive_record(region, 2, 3)});
     ::memset(payload_of(*mem, 3), 's', 300);
-    rio_datagram_send d = send_record(slot(region, 3, 300), rx.ep, 4);
+    rio_datagram_send d = send_record(region, 3, 300, rx.ep, 4);
     d.segment_size      = 100;
     post_sends(trq, {d});
     const std::vector<rio_completion> done = dequeue(cq, 4);
@@ -360,9 +444,9 @@ TEST_CASE("rio: segmentation and truncation")
     note("no send segmentation on this system");
 
   // Larger than the payload room: filled, the rest lost, still OK
-  post_receives(rrq, {{slot(region, 4, 4), 5}});
+  post_receives(rrq, {receive_record(region, 4, 5, 4)});
   ::memcpy(payload_of(*mem, 5), "truncated", 9);
-  post_sends(trq, {send_record(slot(region, 5, 9), rx.ep, 6)});
+  post_sends(trq, {send_record(region, 5, 9, rx.ep, 6)});
   const std::vector<rio_completion> done = dequeue(cq, 2);
   CHECK(completion_of(done, 6).result.ok());
   const rio_completion& cut = completion_of(done, 5);
@@ -370,7 +454,8 @@ TEST_CASE("rio: segmentation and truncation")
   REQUIRE(cut.result.ok());
   CHECK(cut.transferred == 4);
   datagram_receive out{};
-  const void* payload = rio_datagram(region, 4 * SLOT, cut, out);
+  rio_datagram(meta_of(region, 4), cut, out);
+  const void* payload = payload_of(*mem, 4);
   CHECK(out.truncated);
   CHECK(out.size == 4);
   CHECK(::memcmp(payload, "trun", 4) == 0);
@@ -397,7 +482,8 @@ TEST_CASE("rio: full request queue, wrong family, aborts on close")
 
   // Three receives on room for two: OK, two posted
   const rio_datagram_receive receives[3] = {
-      {slot(region, 0), 1}, {slot(region, 1), 2}, {slot(region, 2), 3}};
+      receive_record(region, 0, 1), receive_record(region, 1, 2),
+      receive_record(region, 2, 3)};
   size_t posted = 0;
   auto r        = rio_request_queue_receive(rq, receives, 3, posted);
   INFO("native code: " << r.native_code);
@@ -410,8 +496,8 @@ TEST_CASE("rio: full request queue, wrong family, aborts on close")
   v6.address[15]                   = 1; // ::1
   v6.port                          = 9;
   const rio_datagram_send sends[2] = {
-      send_record(slot(region, 3, 1), loopback(closed_port()), 10),
-      send_record(slot(region, 4, 1), v6, 11)};
+      send_record(region, 3, 1, loopback(closed_port()), 10),
+      send_record(region, 4, 1, v6, 11)};
   r = rio_request_queue_send(rq, sends, 2, posted);
   CHECK(r.result == rio_post_result::RIO_POST_WRONG_FAMILY);
   CHECK(r.native_kind == native_error_kind::NATIVE_ERROR_NONE);
@@ -448,8 +534,8 @@ TEST_CASE("rio: connected UDP")
   create_rq(u.h, cq, 2, 2, rq);
   // The peer's closed port fails the waiting receive; `to` all zero is the
   // connected peer
-  post_receives(rq, {{slot(region, 0), 1}});
-  post_sends(rq, {send_record(slot(region, 1, 1), ip_endpoint{}, 2)});
+  post_receives(rq, {receive_record(region, 0, 1)});
+  post_sends(rq, {send_record(region, 1, 1, ip_endpoint{}, 2)});
   const std::vector<rio_completion> done = dequeue(cq, 2);
   CHECK(completion_of(done, 2).result.ok());
   INFO("receive native code: " << completion_of(done, 1).result.native_code);
@@ -494,7 +580,7 @@ TEST_CASE("rio: an armed completion queue wakes the async I/O wait")
   CHECK(count == 0);
 
   // A completion makes it return early, with nothing of its own
-  post_receives(rq, {{slot(region, 0), 1}});
+  post_receives(rq, {receive_record(region, 0, 1)});
   size_t sent = 0;
   REQUIRE(socket_send_datagrams(tx.h, &d, 1, sent).ok());
   w = async_io_queue_wait(q, out, 1, 1, deadline_after(10'000 * MS), count);
@@ -503,7 +589,7 @@ TEST_CASE("rio: an armed completion queue wakes the async I/O wait")
   CHECK(dequeue(cq, 1)[0].user == 1);
 
   // Arming with a completion already there notifies at once
-  post_receives(rq, {{slot(region, 1), 2}});
+  post_receives(rq, {receive_record(region, 1, 2)});
   REQUIRE(socket_send_datagrams(tx.h, &d, 1, sent).ok());
   sleep_until(deadline_after(200 * MS));
   REQUIRE(rio_completion_queue_arm(cq).ok());
@@ -597,7 +683,7 @@ TEST_CASE("rio: tracking")
   CHECK(m.words[detail::RIO_CQ_META_USERS] == 2);
 
   // Requests count until dequeued, even past the socket's close
-  post_receives(rq, {{slot(region, 0), 1}});
+  post_receives(rq, {receive_record(region, 0, 1)});
   REQUIRE(detail::track_get(detail::RIO_COMPLETION_QUEUE_TRACK_TYPE, cq_key, &m));
   CHECK(m.words[detail::RIO_CQ_META_IN_FLIGHT] == 1);
   socket_close(u.h, false);

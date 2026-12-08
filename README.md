@@ -6,25 +6,25 @@ osprim provides **mechanism, not policy**: the lowest-level building blocks, wit
 ## Status:
 [![CI](https://github.com/Engifrice/osprim/actions/workflows/CI.yml/badge.svg?branch=main&event=push)](https://github.com/Engifrice/osprim/actions/workflows/CI.yml)
 
-| Module            | Header                 | Contents                                                                                                                                                                         |
-| ----------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Base              | `osprim/base.hpp`      | Library lifetime, results, native errors, diagnostics (leak and misuse reports)                                                                                                  |
-| Clock             | `osprim/clock.hpp`     | Awake, continuous and wall clocks; raw tick counter                                                                                                                              |
-| Wait              | `osprim/wait.hpp`      | Wait on an address until woken or an awake deadline; wake one or all                                                                                                             |
-| Thread            | `osprim/thread.hpp`    | Create, join with a deadline, detach; ids, names, scheduling classes; yield, spin hint, precise sleep                                                                            |
-| Power             | `osprim/power.hpp`     | Timer resolution, process activity, performance sessions, thermal state                                                                                                          |
-| Topology          | `osprim/topology.hpp`  | CPU budget, core classes and caches, thread affinity, cache line constants                                                                                                       |
-| File              | `osprim/file.hpp`      | Open, positioned read and write, flush, size and identity, adoption of native handles, unbuffered I/O                                                                            |
-| Region            | `osprim/region.hpp`    | Mapped regions of files                                                                                                                                                          |
-| Async I/O         | `osprim/async_io.hpp`  | Asynchronous file reads and writes and socket operations where the kernel performs them (I/O completion ports, io_uring): queues, batched submission, deadlines, wakes          |
-| Registered I/O    | `osprim/rio.hpp`       | Windows RIO for UDP: registered memory, request queues posting batches in one system call, completion queues read without one, wakes through an async I/O queue           |
-| Path              | `osprim/path.hpp`      | Directory handles and operations relative to them: entry information, create, remove, rename, symlink targets, listing, canonical paths, the current directory, backup exclusion |
-| Known directories | `osprim/known_dir.hpp` | Where the platform wants data, state, caches and temporary files; the executable's and resources' directories; overrides                                                         |
-| Dynamic libraries | `osprim/dynlib.hpp`    | Load by path or from the system, symbols, release, the path of the module containing an address                                                                                  |
-| Socket            | `osprim/socket.hpp`    | UDP and TCP over IPv4 and IPv6: open, bind, options, multicast, connect, listen, accept, batched datagrams with extras and segmentation, gather and scatter streams              |
-| Readiness queue   | `osprim/socket_ready.hpp` | Which sockets became readable or writable (epoll, kqueue): batched watch, edge-triggered waits with deadlines, wakes                                                       |
-| Network information | `osprim/net.hpp`     | Interfaces and their addresses, change notifications, blocking name resolution through the OS resolver                                                                     |
-| Platform          | `osprim/platform.hpp`  | `OSPRIM_OS_*` and `OSPRIM_ARCH_*` macros                                                                                                                                         |
+| Module              | Header                    | Contents                                                                                                                                                                         |
+| ------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Base                | `osprim/base.hpp`         | Library lifetime, results, native errors, diagnostics (leak and misuse reports)                                                                                                  |
+| Clock               | `osprim/clock.hpp`        | Awake, continuous and wall clocks; raw tick counter                                                                                                                              |
+| Wait                | `osprim/wait.hpp`         | Wait on an address until woken or an awake deadline; wake one or all                                                                                                             |
+| Thread              | `osprim/thread.hpp`       | Create, join with a deadline, detach; ids, names, scheduling classes; yield, spin hint, precise sleep                                                                            |
+| Power               | `osprim/power.hpp`        | Timer resolution, process activity, performance sessions, thermal state                                                                                                          |
+| Topology            | `osprim/topology.hpp`     | CPU budget, core classes and caches, thread affinity, cache line constants                                                                                                       |
+| File                | `osprim/file.hpp`         | Open, positioned read and write, flush, size and identity, adoption of native handles, unbuffered I/O                                                                            |
+| Region              | `osprim/region.hpp`       | Mapped regions of files                                                                                                                                                          |
+| Async I/O           | `osprim/async_io.hpp`     | Asynchronous file reads and writes and socket operations where the kernel performs them (I/O completion ports, io_uring): queues, batched submission, deadlines, wakes           |
+| Registered I/O      | `osprim/rio.hpp`          | Windows RIO for UDP: registered memory, request queues posting batches in one system call, completion queues read without one, wakes through an async I/O queue                  |
+| Path                | `osprim/path.hpp`         | Directory handles and operations relative to them: entry information, create, remove, rename, symlink targets, listing, canonical paths, the current directory, backup exclusion |
+| Known directories   | `osprim/known_dir.hpp`    | Where the platform wants data, state, caches and temporary files; the executable's and resources' directories; overrides                                                         |
+| Dynamic libraries   | `osprim/dynlib.hpp`       | Load by path or from the system, symbols, release, the path of the module containing an address                                                                                  |
+| Socket              | `osprim/socket.hpp`       | UDP and TCP over IPv4 and IPv6: open, bind, options, multicast, connect, listen, accept, batched datagrams with extras and segmentation, gather and scatter streams              |
+| Readiness queue     | `osprim/socket_ready.hpp` | Which sockets became readable or writable (epoll, kqueue): batched watch, edge-triggered waits with deadlines, wakes                                                             |
+| Network information | `osprim/net.hpp`          | Interfaces and their addresses, change notifications, blocking name resolution through the OS resolver                                                                           |
+| Platform            | `osprim/platform.hpp`     | `OSPRIM_OS_*` and `OSPRIM_ARCH_*` macros                                                                                                                                         |
 
 `osprim/osprim.hpp` includes everything.
 
@@ -248,18 +248,18 @@ A `file_handle` is the native handle: no state outside handle tracking, free to 
 
 ## Async I/O
 
-| Your goal                                        | Use                       |
-| ------------------------------------------------ | ------------------------- |
-| Know at compile time whether the platform has it | `ASYNC_IO_AVAILABLE`      |
-| Create a queue (and learn if the OS allows it)   | `async_io_queue_create()` |
-| Let a file be used with a queue                  | `async_io_queue_attach()` |
-| Let a socket be used with a queue                | `async_io_queue_attach_socket()` |
-| Start operations, several per system call        | `async_io_queue_submit()` |
-| Collect finished operations, with a deadline     | `async_io_queue_wait()`   |
-| Stop an operation early                          | `async_io_queue_cancel()` |
-| Wake the queue's owner from another thread       | `async_io_queue_wake()`   |
+| Your goal                                        | Use                                                 |
+| ------------------------------------------------ | --------------------------------------------------- |
+| Know at compile time whether the platform has it | `ASYNC_IO_AVAILABLE`                                |
+| Create a queue (and learn if the OS allows it)   | `async_io_queue_create()`                           |
+| Let a file be used with a queue                  | `async_io_queue_attach()`                           |
+| Let a socket be used with a queue                | `async_io_queue_attach_socket()`                    |
+| Start operations, several per system call        | `async_io_queue_submit()`                           |
+| Collect finished operations, with a deadline     | `async_io_queue_wait()`                             |
+| Stop an operation early                          | `async_io_queue_cancel()`                           |
+| Wake the queue's owner from another thread       | `async_io_queue_wake()`                             |
 | Let the kernel pick receive buffers (Linux 6.0+) | `async_io_pool_create()`, `async_io_pool_provide()` |
-| Read a datagram out of a pool buffer             | `async_io_pool_datagram()` |
+| Read a datagram out of a pool buffer             | `async_io_pool_datagram()`                          |
 
 **Only where the kernel does it.** osprim never emulates asynchronous I/O with threads: where it is missing, the engine runs `file_read_at()` / `file_write_at()` on threads it owns, with its own policy. Every function is declared on every platform, so `if constexpr (osprim::ASYNC_IO_AVAILABLE)` compiles everywhere.
 
@@ -282,33 +282,33 @@ A `file_handle` is the native handle: no state outside handle tracking, free to 
 
 **Submission can block.** Windows performs some operations inside the submitting call (they still complete through the queue): writes that extend a file and NTFS-compressed or encrypted files. Writing new files (saves, caches) is therefore not asynchronous on Windows: run those writes on an engine thread. Linux hands work that would block to kernel workers.
 
-|                       | Windows                                                  | Linux                                                                                           |
-| --------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Submission            | one `ReadFile` / `WriteFile` / `WSASend` / ... per operation | one `io_uring_enter` per batch; every entry is in the kernel when submission returns          |
-| Sockets               | `WSASend`, `WSARecv`, `WSASendMsg`, `WSARecvMsg`, `ConnectEx` (binds an unbound socket first), `AcceptEx` | `SENDMSG`, `RECVMSG`, `CONNECT`, `ACCEPT`                                   |
-| Failure at submission | the library posts the completion itself                  | the kernel posts it (osprim's own refusals go as a `NOP`)                                       |
-| Wait                  | `GetQueuedCompletionStatusEx` (milliseconds, rounded up) | `io_uring_enter` with a relative timeout (`EXT_ARG`)                                            |
-| Wake                  | a posted packet                                          | an eventfd watched by a poll in the ring                                                        |
-| Cancel                | `CancelIoEx`                                             | `IORING_OP_ASYNC_CANCEL`, sent with the next submission or wait                                 |
-| Optional features     | -                                                        | `SINGLE_ISSUER`, `DEFER_TASKRUN` (6.0, 6.1), `SUBMIT_ALL` (5.18), used when the kernel has them |
-| Buffer pools          | none                                                     | provided buffer rings in the caller's memory; `RECV` and multishot `RECVMSG` (6.0, probed through `SEND_ZC`, added in the same release) |
+|                       | Windows                                                                                                   | Linux                                                                                                                                   |
+| --------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Submission            | one `ReadFile` / `WriteFile` / `WSASend` / ... per operation                                              | one `io_uring_enter` per batch; every entry is in the kernel when submission returns                                                    |
+| Sockets               | `WSASend`, `WSARecv`, `WSASendMsg`, `WSARecvMsg`, `ConnectEx` (binds an unbound socket first), `AcceptEx` | `SENDMSG`, `RECVMSG`, `CONNECT`, `ACCEPT`                                                                                               |
+| Failure at submission | the library posts the completion itself                                                                   | the kernel posts it (osprim's own refusals go as a `NOP`)                                                                               |
+| Wait                  | `GetQueuedCompletionStatusEx` (milliseconds, rounded up)                                                  | `io_uring_enter` with a relative timeout (`EXT_ARG`)                                                                                    |
+| Wake                  | a posted packet                                                                                           | an eventfd watched by a poll in the ring                                                                                                |
+| Cancel                | `CancelIoEx`                                                                                              | `IORING_OP_ASYNC_CANCEL`, sent with the next submission or wait                                                                         |
+| Optional features     | -                                                                                                         | `SINGLE_ISSUER`, `DEFER_TASKRUN` (6.0, 6.1), `SUBMIT_ALL` (5.18), used when the kernel has them                                         |
+| Buffer pools          | none                                                                                                      | provided buffer rings in the caller's memory; `RECV` and multishot `RECVMSG` (6.0, probed through `SEND_ZC`, added in the same release) |
 
 ## Registered I/O (Windows)
 
 `osprim/rio.hpp` gives UDP sockets opened with `socket_desc::registered_io` the Windows Registered I/O path: requests and completions live in queues shared with the kernel, a batch of requests costs one system call, and collecting completions costs none.
 
-| Goal                                        | Use |
-| ------------------------------------------- | --- |
-| Lock memory for requests                    | `rio_region_register()` |
-| Create a queue of completions               | `rio_completion_queue_create()` |
-| Give a socket its requests                  | `rio_request_queue_create()` |
-| Send or receive datagrams, one call a batch | `rio_request_queue_send()`, `rio_request_queue_receive()` |
-| Collect finished requests, no system call   | `rio_completion_queue_dequeue()` |
-| Sleep until requests finish                 | `rio_completion_queue_arm()`, then `async_io_queue_wait()` |
-| Read a received datagram's sender and extras | `rio_datagram()` |
+| Goal                                         | Use                                                        |
+| -------------------------------------------- | ---------------------------------------------------------- |
+| Lock memory for requests                     | `rio_region_register()`                                    |
+| Create a queue of completions                | `rio_completion_queue_create()`                            |
+| Give a socket its requests                   | `rio_request_queue_create()`                               |
+| Send or receive datagrams, one call a batch  | `rio_request_queue_send()`, `rio_request_queue_receive()`  |
+| Collect finished requests, no system call    | `rio_completion_queue_dequeue()`                           |
+| Sleep until requests finish                  | `rio_completion_queue_arm()`, then `async_io_queue_wait()` |
+| Read a received datagram's sender and extras | `rio_datagram()`                                           |
 
-- **Buffers** are named by region and offset. Each starts with `RIO_DATAGRAM_OVERHEAD` bytes for the addresses and control data (the same for sends and receives, so a received buffer is sent back with its payload in place); the payload follows. Records keep the meanings of `datagram_send` (destination, source address, ECN, segment size) and the try-now extras.
-- **Completions** carry the request's `user` value, an `async_io_result` and the payload bytes. Truncation is `OK`; `rio_datagram()` reports it.
+- **Buffers** are named by region and offset. Each request names two: `data`, the payload alone, anywhere in a region, and `meta`, `RIO_DATAGRAM_OVERHEAD` bytes (8-byte aligned) for the addresses, flags and control data, in the same region or another one. A received payload is sent back where it is, with any meta buffer. Records keep the meanings of `datagram_send` (destination, source address, ECN, segment size) and the try-now extras.
+- **Completions** carry the request's `user` value, an `async_io_result` and the payload bytes. Truncation is `OK`; `rio_datagram()` reports it, decoding the receive's meta buffer.
 - **Posting** stops at a full request queue (`OK`, fewer posted) and refuses a destination of the wrong family before any system call (`WRONG_FAMILY`).
 - **Waking:** a completion queue created with `wake` makes that async I/O queue's wait return early once per `rio_completion_queue_arm()`. Loop: dequeue until empty, arm, wait.
 - **Lifetimes:** a request queue lives as long as its socket; closing the socket aborts its requests (`CANCELED`). Destroy completion queues after dequeuing those, and deregister regions last.
@@ -316,14 +316,14 @@ A `file_handle` is the native handle: no state outside handle tracking, free to 
 
 ## Network information
 
-| Goal                                                 | Use |
-| ---------------------------------------------------- | --- |
-| List the interfaces and their addresses              | `net_interfaces_query()` |
+| Goal                                                                  | Use                                                              |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| List the interfaces and their addresses                               | `net_interfaces_query()`                                         |
 | Learn that the network changed (Wi-Fi to cellular, cable out, VPN up) | `net_interfaces_watch_begin()`, wait on its counter, query again |
-| Linux: let a watch read its socket                   | `net_interfaces_watch_process()` |
-| Android, tests: count a change on every watch        | `net_interfaces_report_change()` |
-| Resolve a host name to addresses (blocking)          | `net_resolve()` |
-| Ask the OS whether to trust a TLS server's certificates (blocking) | `net_certificate_verify()` |
+| Linux: let a watch read its socket                                    | `net_interfaces_watch_process()`                                 |
+| Android, tests: count a change on every watch                         | `net_interfaces_report_change()`                                 |
+| Resolve a host name to addresses (blocking)                           | `net_resolve()`                                                  |
+| Ask the OS whether to trust a TLS server's certificates (blocking)    | `net_certificate_verify()`                                       |
 
 - **Queries** return totals whether or not the arrays fit (`TOO_SMALL`): query with capacities 0 for the sizes. Each interface's addresses are next to each other. Link-local IPv6 addresses carry their interface as `scope_id`.
 - **Watches** only count: the OS source increments the caller's counter and wakes its waiters, and the caller queries again. Up to `NET_INTERFACES_WATCH_MAX` at once. Once a watch ends, its counter is no longer touched, even by an OS callback still running.

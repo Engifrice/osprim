@@ -1,21 +1,26 @@
 /*****************************************************************/ /**
  * @file   rio_windows.cpp
  * @brief  Registered I/O on Windows: the function table looked up by
- * socket initialization (socket_windows.cpp), RIO calls, and the
- * overhead at the start of each request's buffer.
+ * socket initialization (socket_windows.cpp), RIO calls, and the meta
+ * buffer of each request.
  *
- * - Overhead layout (offsets from the buffer's start): the peer's address
+ * - Meta layout (offsets from the meta buffer's start): the peer's address
  *   at 0 (a SOCKADDR_INET: 28 bytes, room for 32), the local address area
  *   at 32 (reserved: the arrival address comes as packet info in the
  *   control data, as for try-now receives), the flags at 64 (a DWORD,
  *   room for 8), the control data at 72 (RIO_CMSG_BUFFER: its 8-byte
- *   header, then up to 160 bytes of messages). Offsets are 8-byte aligned
- *   when the buffer is, as control messages need.
+ *   header, then up to 160 bytes of messages). Offsets are 8-byte aligned,
+ *   as control messages need, since the meta buffer is.
+ * - RIOSendEx / RIOReceiveEx take the payload, the addresses, the control
+ *   data and the flags as separate buffers: the payload is the request's
+ *   `data`, the others are slices of its `meta`, possibly in another
+ *   region.
  * - Sends build their address and control data exactly as try-now sends
- *   (socket_datagram_send_header, then copied into the overhead); the
+ *   (socket_datagram_send_header, then copied into the meta buffer); the
  *   source address goes as IP_PKTINFO / IPV6_PKTINFO (RIOSendEx refuses a
  *   local address: WSAEINVAL). Receives are decoded by
- *   socket_datagram_receive_finish, from a WSAMSG pointing at the overhead.
+ *   socket_datagram_receive_finish, from a WSAMSG pointing at the meta
+ *   buffer.
  * - Posting: every request is deferred (RIO_MSG_DEFER), then one commit
  *   (RIO_MSG_COMMIT_ONLY) per batch, also when the batch stopped early.
  *   WSAENOBUFS from a post means the request queue is full (measured,
@@ -301,8 +306,8 @@ namespace osprim
         const RIO_EXTENSION_FUNCTION_TABLE* t = table();
         if (t == nullptr)
           return fail(R::RIO_REQUEST_QUEUE_CREATE_UNSUPPORTED, table_error());
-        // One data buffer per request: the overhead and payload are one
-        // buffer
+        // One data buffer per request (the payload); the addresses and
+        // control data are separate buffers of the same call
         const RIO_RQ rq = t->RIOCreateRequestQueue(
             static_cast<SOCKET>(desc.socket.native), desc.max_receives, 1,
             desc.max_sends, 1, cq_of(*desc.receive_queue), cq_of(*desc.send_queue),
@@ -348,19 +353,19 @@ namespace osprim
             result = fail(R::RIO_POST_WRONG_FAMILY);
             break;
           }
-          // Built as a try-now send, then copied into the overhead
+          // Built as a try-now send, then copied into the meta buffer
           WSAMSG m{};
           native_address address;
           WSABUF piece[1];
           socket_send_control control;
           socket_datagram_send_header(m, d, s->family, &address, piece, &control);
-          const auto* region   = rio_state<region_state>(*r.data.region);
-          unsigned char* start = region->start + r.data.offset;
+          const auto* meta     = rio_state<region_state>(*r.meta.region);
+          unsigned char* start = meta->start + r.meta.offset;
           RIO_BUF to{};
           if (m.name != nullptr)
           {
             ::memcpy(start + PEER_OFFSET, &address, sizeof(address));
-            to = slice(region, r.data.offset + PEER_OFFSET, ADDRESS_SIZE);
+            to = slice(meta, r.meta.offset + PEER_OFFSET, ADDRESS_SIZE);
           }
           RIO_BUF ctl{};
           if (m.Control.len != 0)
@@ -371,11 +376,10 @@ namespace osprim
             ::memcpy(start + CONTROL_OFFSET, &head, sizeof(head));
             ::memcpy(
                 start + CONTROL_OFFSET + CONTROL_BASE, m.Control.buf, m.Control.len);
-            ctl = slice(region, r.data.offset + CONTROL_OFFSET, total);
+            ctl = slice(meta, r.meta.offset + CONTROL_OFFSET, total);
           }
           RIO_BUF data = slice(
-              region, r.data.offset + RIO_DATAGRAM_OVERHEAD,
-              r.data.size - RIO_DATAGRAM_OVERHEAD);
+              rio_state<region_state>(*r.data.region), r.data.offset, r.data.size);
           if (!t->RIOSendEx(
                   q, &data, 1, nullptr, m.name != nullptr ? &to : nullptr,
                   m.Control.len != 0 ? &ctl : nullptr, nullptr, RIO_MSG_DEFER,
@@ -406,18 +410,17 @@ namespace osprim
         for (; i < count; ++i)
         {
           const rio_datagram_receive& r = records[i];
-          const auto* region            = rio_state<region_state>(*r.data.region);
-          unsigned char* start          = region->start + r.data.offset;
+          const auto* meta              = rio_state<region_state>(*r.meta.region);
+          unsigned char* start          = meta->start + r.meta.offset;
           // Cleared so that a field the OS leaves alone decodes as empty
           ::memset(start + PEER_OFFSET, 0, sizeof(ADDRESS_FAMILY));
           ::memset(start + FLAGS_OFFSET, 0, sizeof(DWORD));
           ::memset(start + CONTROL_OFFSET, 0, sizeof(RIO_CMSG_BUFFER));
-          RIO_BUF remote = slice(region, r.data.offset + PEER_OFFSET, ADDRESS_SIZE);
-          RIO_BUF ctl = slice(region, r.data.offset + CONTROL_OFFSET, CONTROL_SIZE);
-          RIO_BUF flags = slice(region, r.data.offset + FLAGS_OFFSET, FLAGS_SIZE);
-          RIO_BUF data  = slice(
-              region, r.data.offset + RIO_DATAGRAM_OVERHEAD,
-              r.data.size - RIO_DATAGRAM_OVERHEAD);
+          RIO_BUF remote = slice(meta, r.meta.offset + PEER_OFFSET, ADDRESS_SIZE);
+          RIO_BUF ctl    = slice(meta, r.meta.offset + CONTROL_OFFSET, CONTROL_SIZE);
+          RIO_BUF flags  = slice(meta, r.meta.offset + FLAGS_OFFSET, FLAGS_SIZE);
+          RIO_BUF data   = slice(
+              rio_state<region_state>(*r.data.region), r.data.offset, r.data.size);
           if (!t->RIOReceiveEx(
                   q, &data, 1, nullptr, &remote, &ctl, &flags, RIO_MSG_DEFER,
                   context_of(r.user)))
@@ -435,11 +438,12 @@ namespace osprim
         return result;
       }
 
-      const void* platform_rio_datagram(
-          const rio_region& region, uint32_t offset, const rio_completion& c,
+      void platform_rio_datagram(
+          const rio_buffer& meta, const rio_completion& c,
           datagram_receive& out) noexcept
       {
-        unsigned char* start = rio_state<region_state>(region)->start + offset;
+        unsigned char* start =
+            rio_state<region_state>(*meta.region)->start + meta.offset;
         native_address address;
         ::memcpy(&address, start + PEER_OFFSET, sizeof(address));
         WSAMSG m{};
@@ -453,7 +457,6 @@ namespace osprim
               head.TotalLength - CONTROL_BASE,
               reinterpret_cast<char*>(start + CONTROL_OFFSET + CONTROL_BASE)};
         socket_datagram_receive_finish(m, address, c.transferred, false, &out);
-        return start + RIO_DATAGRAM_OVERHEAD;
       }
     } // namespace detail
   } // namespace v0_1
