@@ -506,6 +506,10 @@ namespace osprim
           if (e == ECONNREFUSED) // connected socket: the peer's port is closed
             return fail(R::ASYNC_IO_REFUSED, e);
           break;
+        case K::ASYNC_IO_OP_READABLE:
+          // A broken connection shows in the poll's mask (OK), and the
+          // receive that follows reports it: only the poll itself fails here
+          break;
         case K::ASYNC_IO_OP_CONNECT:
           switch (e)
           {

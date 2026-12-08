@@ -456,7 +456,8 @@ TEST_CASE("async_io sockets: readable wait holds no buffer")
   size_t total = 0;
   while (total < 4)
   {
-    const socket_mutable_buffer room{in + total, sizeof(in) - total};
+    const socket_mutable_buffer room{
+        in + total, static_cast<uint32_t>(sizeof(in) - total)};
     size_t received = 0;
     const auto st   = socket_receive_stream(p.server, &room, 1, received);
     if (st.result == stream_receive_result::STREAM_RECEIVE_WOULD_BLOCK)
