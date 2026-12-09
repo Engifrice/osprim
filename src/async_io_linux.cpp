@@ -405,6 +405,15 @@ namespace osprim
         return r == -EINTR || r == -EAGAIN || r == -EBUSY;
       }
 
+      /// @brief How a submission refused with errno `e` is reported: for now
+      /// (the ring still works), or for good
+      async_io_submit_result submit_failure(int e) noexcept
+      {
+        return transient(-static_cast<long>(e))
+                   ? async_io_submit_result::ASYNC_IO_SUBMIT_NO_RESOURCES
+                   : async_io_submit_result::ASYNC_IO_SUBMIT_SYSTEM_ERROR;
+      }
+
       /// @brief A cleared submission entry, handing queued entries to the
       /// kernel first if the queue is full.
       /// @return null if the queue stays full
@@ -964,12 +973,12 @@ namespace osprim
             if (const int e = hand_over(); e != 0)
             {
               *submitted = i;
-              return fail(R::ASYNC_IO_SUBMIT_SYSTEM_ERROR, e);
+              return fail(submit_failure(e), e);
             }
             if (unsubmitted(s) >= s->sq_entries)
             {
               *submitted = i;
-              return fail(R::ASYNC_IO_SUBMIT_SYSTEM_ERROR, EBUSY);
+              return fail(R::ASYNC_IO_SUBMIT_NO_RESOURCES, EBUSY);
             }
           }
 
@@ -1136,7 +1145,7 @@ namespace osprim
           if (const int e = hand_over(); e != 0)
           {
             *submitted = i;
-            return fail(R::ASYNC_IO_SUBMIT_SYSTEM_ERROR, e);
+            return fail(submit_failure(e), e);
           }
         }
         *submitted = i;

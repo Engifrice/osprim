@@ -652,7 +652,8 @@ namespace osprim
     enum class async_io_submit_result : uint8_t
     {
       ASYNC_IO_SUBMIT_OK, ///< `submitted` < `count` only when the queue reached its capacity
-      ASYNC_IO_SUBMIT_SYSTEM_ERROR, ///< The queue refused further work (see native_code)
+      ASYNC_IO_SUBMIT_SYSTEM_ERROR, ///< The queue failed: nothing more can start on it (see native_code)
+      ASYNC_IO_SUBMIT_NO_RESOURCES, ///< Refused for now, the queue still works: the OS is short of kernel memory (Linux: EAGAIN; EBUSY, completions waiting to be collected; Windows: out of memory or quota). Collect completions or wait, then submit the rest again
     };
 
     /// @brief Starts `ops[0..count)` in order, with a single system call

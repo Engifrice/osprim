@@ -708,6 +708,28 @@ namespace osprim
         return {};
       }
 
+      /// @brief How a refused completion post is reported: for now (the
+      /// system is short of memory or quota, the port still works), or for
+      /// good
+      async_io_submit_result submit_failure(DWORD e) noexcept
+      {
+        switch (e)
+        {
+        case ERROR_NOT_ENOUGH_MEMORY:
+        case ERROR_OUTOFMEMORY:
+        case ERROR_NO_SYSTEM_RESOURCES:
+        case ERROR_NONPAGED_SYSTEM_RESOURCES:
+        case ERROR_PAGED_SYSTEM_RESOURCES:
+        case ERROR_WORKING_SET_QUOTA:
+        case ERROR_PAGEFILE_QUOTA:
+        case ERROR_COMMITMENT_LIMIT:
+        case ERROR_NOT_ENOUGH_QUOTA:
+          return async_io_submit_result::ASYNC_IO_SUBMIT_NO_RESOURCES;
+        default:
+          return async_io_submit_result::ASYNC_IO_SUBMIT_SYSTEM_ERROR;
+        }
+      }
+
       status<async_io_submit_result> platform_async_io_submit(
           async_io_queue& q, async_io_op_header* const* ops, size_t count,
           size_t* submitted) noexcept
@@ -734,9 +756,8 @@ namespace osprim
           if (key != KEY_IO && !::PostQueuedCompletionStatus(s->port, 0, key, ov))
           {
             *submitted = i;
-            return fail(
-                async_io_submit_result::ASYNC_IO_SUBMIT_SYSTEM_ERROR,
-                ::GetLastError());
+            const DWORD e = ::GetLastError();
+            return fail(submit_failure(e), e);
           }
           ++s->in_flight;
         }
